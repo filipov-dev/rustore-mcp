@@ -2039,8 +2039,8 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcp-kit"
-version = "0.1.0"
-source = "git+https://git.sourcecraft.dev/filipov-dev/mcp-kit.git?tag=v0.1.0#47984e0692a8e83fe5368623a16dd1c2da904ebe"
+version = "0.2.1"
+source = "git+https://git.sourcecraft.dev/filipov-dev/mcp-kit.git?tag=v0.2.1#efdc2922b27ae4ba2218a43f181012bc2c4115d8"
 dependencies = [
  "clap",
  "dirs",
@@ -2048,6 +2048,7 @@ dependencies = [
  "ratatui",
  "rmcp",
  "robius-authentication",
+ "security-framework 3.7.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3005,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "rustore-api"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -3029,7 +3030,7 @@ dependencies = [
 
 [[package]]
 name = "rustore-mcp"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3060,7 +3061,7 @@ dependencies = [
 
 [[package]]
 name = "rustore-mcp-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "jaq-core",
  "jaq-json",
