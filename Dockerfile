@@ -1,16 +1,19 @@
-# rustore-mcp в HTTP-режиме (serve --http).
+# rustore-mcp в HTTP-режиме (serve --http-config).
 #
 #   docker build -t rustore-mcp .
 #   docker run --rm -p 127.0.0.1:8766:8766 \
-#     -v "$PWD/tokens.toml:/etc/rustore-mcp/tokens.toml:ro" \
+#     -v "$PWD/http.toml:/etc/rustore-mcp/http.toml:ro" \
 #     -v "$PWD/rustore-key.json:/run/secrets/rustore-key:ro" \
 #     rustore-mcp
 #
+# Все настройки — в http.toml (пример — http.example.toml): его должен читать пользователь
+# контейнера (uid 10001). Файла по умолчанию в образе нет: без токенов доступа клиентов
+# сервер не запускается. В http.toml — только SHA-256 этих токенов, клиенты MCP присылают
+# сами токены в заголовке Authorization.
+#
 # Ключ RuStore API в образ не попадает: он монтируется файлом секрета
 # (/run/secrets/rustore-key, JSON {"keyId", "privateKey"}) с правами 0600 или 0400,
-# владелец — пользователь контейнера (uid 10001). Клиенты MCP приходят со своими
-# токенами доступа в заголовке Authorization; в tokens.toml — только SHA-256 этих
-# токенов. Подробности — docs/http.md.
+# владелец — пользователь контейнера. Подробности — docs/http.md.
 #
 # Бинарник собирается в Alpine статически (musl, без libdbus и OpenSSL), как бинарники
 # релизов. Итоговый образ — минимальный alpine: из пакетов только корневые сертификаты
@@ -61,8 +64,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD wget -q -O /dev/null http://127.0.0.1:8766/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/rustore-mcp"]
-# Внутри контейнера слушаем все интерфейсы; на хосте публикуйте порт только на loopback
-# (-p 127.0.0.1:8766:8766) или за TLS reverse proxy.
-CMD ["serve", "--http", "--listen", "0.0.0.0:8766", \
-     "--access-tokens", "/etc/rustore-mcp/tokens.toml", \
-     "--key-file", "/run/secrets/rustore-key"]
+# Внутри контейнера сервер должен слушать все интерфейсы (listen = "0.0.0.0:8766" в
+# http.toml); на хосте публикуйте порт только на loopback (-p 127.0.0.1:8766:8766) или за
+# TLS reverse proxy.
+CMD ["serve", "--http-config", "/etc/rustore-mcp/http.toml"]

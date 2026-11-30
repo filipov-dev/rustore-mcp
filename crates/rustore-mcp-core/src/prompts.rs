@@ -221,12 +221,12 @@ const PACKAGE_NAME: PromptArg = PromptArg {
     required: false,
 };
 
-const ACCESS_NOTE: &str = "If a tool below is not available, the server may run with dynamic \
-toolsets: call `list_toolsets` and turn on the needed toolsets with `enable_toolset`, or the \
-toolset is not in --toolsets: ask the user to add it. A tool above the server's access level is \
-not registered: tell the user which access it needs (write or destructive: the access of the \
-server's profile, set with `rustore-mcp ui`; for a server in HTTP mode, its flags) instead of \
-working around it with `api_request`.";
+const ACCESS_NOTE: &str = "If a tool below is not available, its toolset may be off: when the \
+server has `list_toolsets`, turn on the needed toolsets with `enable_toolset`; otherwise the \
+user can enable them for the server's profile in `rustore-mcp ui` (in HTTP mode: in the HTTP \
+config file of the server). A tool above the server's access level is not registered: tell the \
+user which access it needs (write or destructive, which the user can allow in the same place) \
+instead of working around it with `api_request`.";
 
 const DESTRUCTIVE_RULE: &str = "Destructive steps reach real RuStore users or money. Before \
 each of them tell the user exactly what will happen, get an explicit yes for that step, and \

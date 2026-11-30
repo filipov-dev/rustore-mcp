@@ -2,15 +2,20 @@
 //! токенов подменены `wiremock`, запросы MCP отправляются вручную через `reqwest`. Ключ
 //! RuStore API сгенерирован в тесте и читается из файла с правами 0600, как секрет Docker.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::time::Duration;
 
+use mcp_kit::approval::testing::MemoryStore as Approvals;
+use mcp_kit::settings::{Limits, ProfileConfig};
+use mcp_kit::{AccessLevel as Level, ProfileAccess};
 use rustore_api::auth::MemoryStore;
+use rustore_api::push::PushCredentials;
 use rustore_api::testing;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::super::access_tokens::hash_hex;
 use super::*;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -27,29 +32,29 @@ fn first_toolset() -> &'static str {
     rustore_api::spec::toolsets()[0].slug
 }
 
-fn tokens_file(dir: &Path) -> PathBuf {
-    let text = format!(
-        r#"
-        [[tokens]]
-        name = "reader"
-        sha256 = "{reader}"
-
-        [[tokens]]
-        name = "writer"
-        sha256 = "{writer}"
-        access = "write"
-        toolsets = ["{toolset}"]
-        "#,
-        reader = hash_hex(&access_token("reader")),
-        writer = hash_hex(&access_token("writer")),
-        toolset = first_toolset(),
-    );
-    let path = dir.join("tokens.toml");
-    std::fs::write(&path, text).unwrap();
-    path
+fn hash_hex(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
-fn key_file(dir: &Path) -> PathBuf {
+/// Запись `[[tokens]]` с дополнительными полями `extra`.
+fn token(name: &str, extra: &str) -> String {
+    format!(
+        "\n[[tokens]]\nname = \"{name}\"\nsha256 = \"{}\"\n{extra}\n",
+        hash_hex(&access_token(name))
+    )
+}
+
+/// Токены тестового сервера.
+fn tokens() -> String {
+    let writer = format!("access = \"write\"\ntoolsets = [\"{}\"]", first_toolset());
+    [token("reader", ""), token("writer", &writer)].concat()
+}
+
+/// Файл ключа с правами 0600 и поле `key_file` с его путём.
+fn key_file(dir: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("rustore-key.json");
     let text = json!({
@@ -58,49 +63,42 @@ fn key_file(dir: &Path) -> PathBuf {
     });
     std::fs::write(&path, text.to_string()).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    path
+    format!("key_file = {path:?}\n")
 }
 
-#[derive(Debug, clap::Parser)]
-struct Wrapper {
-    #[command(flatten)]
-    serve: ServeArgs,
+/// Проект и сервисный токен push из файла и из профиля.
+const FILE_PUSH: &str = "file-project-b5ae1";
+const PROFILE_PUSH: &str = "profile-project-b5ae1";
+const PUSH_TOKEN: &str = "push-service-token-abcdef0123456789";
+
+/// Файл push с правами 0400 и поле `push_file` с его путём.
+fn push_file(dir: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("push.json");
+    let text = json!({"projectId": FILE_PUSH, "serviceToken": PUSH_TOKEN});
+    std::fs::write(&path, text.to_string()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    format!("push_file = {path:?}\n")
 }
 
-fn try_parse(args: &[&str]) -> Result<ServeArgs, clap::Error> {
-    use clap::Parser;
-    let mut argv = vec!["serve"];
-    argv.extend_from_slice(args);
-    Wrapper::try_parse_from(argv).map(|w| w.serve)
+fn parse(text: &str) -> HttpFile {
+    HttpFile::parse(text, &HTTP_SPEC).unwrap()
 }
 
-fn load(args: &[&str]) -> anyhow::Result<HttpSetup> {
-    HttpSetup::load(&try_parse(args).unwrap(), &MemoryStore::new(), None)
+/// Настройки без профилей и системного хранилища, как в контейнере.
+fn load(text: &str) -> anyhow::Result<HttpSetup> {
+    HttpSetup::load(parse(text), &MemoryStore::new(), None, None)
 }
 
-/// Средства теста: временный каталог, файлы ключа и токенов.
-struct Fixture {
-    _dir: tempfile::TempDir,
-    tokens: String,
-    key: String,
-}
-
-fn fixture() -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
-    let tokens = tokens_file(dir.path()).to_str().unwrap().to_owned();
-    let key = key_file(dir.path()).to_str().unwrap().to_owned();
-    Fixture {
-        _dir: dir,
-        tokens,
-        key,
-    }
+/// Текст ошибки запуска с такими настройками.
+fn load_error(text: &str) -> String {
+    format!("{:#}", load(text).err().unwrap())
 }
 
 struct TestServer {
     base: String,
     http: reqwest::Client,
     cancel: CancellationToken,
-    _fixture: Fixture,
 }
 
 impl Drop for TestServer {
@@ -109,19 +107,12 @@ impl Drop for TestServer {
     }
 }
 
-/// Сервер из флагов `serve --http ...` с RuStore API и выпуском токенов на `api`.
-async fn start(api: &MockServer, extra: &[&str]) -> TestServer {
-    let fixture = fixture();
-    let mut args = vec![
-        "--http",
-        "--access-tokens",
-        fixture.tokens.as_str(),
-        "--key-file",
-        fixture.key.as_str(),
-        "--allow-write",
-    ];
-    args.extend_from_slice(extra);
-    let mut setup = load(&args).unwrap();
+/// Сервер с доступом `write`, ключом из файла, токенами [`tokens`] и полями `extra`. RuStore
+/// API и выпуск токенов — на `api`.
+async fn start(api: &MockServer, extra: &str) -> TestServer {
+    let dir = tempfile::tempdir().unwrap();
+    let key = key_file(dir.path());
+    let mut setup = load(&format!("access = \"write\"\n{key}{extra}\n{}", tokens())).unwrap();
     setup.config.base_url = api.uri().parse().unwrap();
     setup.config.retry.max_retries = 0;
     let tokens = KeyTokens::with_base_url(testing::api_key(), &setup.config.base_url).unwrap();
@@ -144,7 +135,6 @@ async fn start(api: &MockServer, extra: &[&str]) -> TestServer {
         base: format!("http://{addr}"),
         http: reqwest::Client::new(),
         cancel,
-        _fixture: fixture,
     }
 }
 
@@ -251,7 +241,7 @@ async fn mount_rustore(api: &MockServer, token_requests: u64) {
 #[tokio::test]
 async fn health_needs_no_token() {
     let api = MockServer::start().await;
-    let server = start(&api, &[]).await;
+    let server = start(&api, "").await;
     let response = server
         .http
         .get(format!("{}{HEALTH_PATH}", server.base))
@@ -268,7 +258,7 @@ async fn health_needs_no_token() {
 #[tokio::test]
 async fn missing_malformed_or_foreign_token_is_401() {
     let api = MockServer::start().await;
-    let server = start(&api, &[]).await;
+    let server = start(&api, "").await;
 
     let response = server.post(&initialize()).send().await.unwrap();
     assert_eq!(response.status().as_u16(), 401);
@@ -333,11 +323,11 @@ async fn missing_malformed_or_foreign_token_is_401() {
 #[tokio::test]
 async fn foreign_host_and_origin_are_403_even_without_token() {
     let api = MockServer::start().await;
-    let server = start(&api, &["--allowed-origin", "http://localhost:6274"]).await;
+    let server = start(&api, "allowed_origins = [\"http://localhost:6274\"]").await;
     let (status, body) =
         TestServer::send(server.post(&initialize()).header("host", "evil.example")).await;
     assert_eq!(status, 403, "{body}");
-    assert!(body.contains("--allowed-host"), "{body}");
+    assert!(body.contains("`allowed_hosts`"), "{body}");
     let (status, body) = TestServer::send(
         server
             .authed("reader", &initialize())
@@ -345,7 +335,7 @@ async fn foreign_host_and_origin_are_403_even_without_token() {
     )
     .await;
     assert_eq!(status, 403, "{body}");
-    assert!(body.contains("--allowed-origin"), "{body}");
+    assert!(body.contains("`allowed_origins`"), "{body}");
     let (status, _) = TestServer::send(
         server
             .authed("reader", &initialize())
@@ -359,7 +349,7 @@ async fn foreign_host_and_origin_are_403_even_without_token() {
 async fn reader_calls_rustore_with_the_server_key() {
     let api = MockServer::start().await;
     mount_rustore(&api, 1).await;
-    let server = start(&api, &[]).await;
+    let server = start(&api, "").await;
 
     let message = server.rpc("reader", &initialize()).await;
     let text = message.to_string();
@@ -414,7 +404,7 @@ async fn reader_calls_rustore_with_the_server_key() {
 #[tokio::test]
 async fn token_settings_choose_access_and_toolsets() {
     let api = MockServer::start().await;
-    let server = start(&api, &[]).await;
+    let server = start(&api, "").await;
     let writer_tools = server.tools("writer").await;
     let writer = names(&writer_tools);
     assert!(
@@ -429,7 +419,8 @@ async fn token_settings_choose_access_and_toolsets() {
             .iter()
             .all(|t| t["annotations"]["readOnlyHint"] == json!(true))
     );
-    // Удалять не может никто: сервер запущен с --allow-write.
+    // Удалять не может никто: доступ файла — write, и подсказка называет файл настроек
+    // HTTP-режима, а не флаг.
     let message = server
         .rpc(
             "writer",
@@ -440,14 +431,15 @@ async fn token_settings_choose_access_and_toolsets() {
         )
         .await
         .to_string();
-    assert!(message.contains("--allow-destructive"), "{message}");
+    assert!(message.contains("HTTP config file"), "{message}");
+    assert!(!message.contains("--allow"), "{message}");
     assert!(api.received_requests().await.unwrap_or_default().is_empty());
 }
 
 #[tokio::test]
 async fn large_request_body_is_413() {
     let api = MockServer::start().await;
-    let server = start(&api, &["--max-request-bytes", "1024"]).await;
+    let server = start(&api, "max_request_bytes = 1024").await;
     let big = call("api_request", json!({"jq": "x".repeat(4096)}));
     let (status, _) = TestServer::send(server.authed("reader", &big)).await;
     assert_eq!(status, 413);
@@ -455,80 +447,81 @@ async fn large_request_body_is_413() {
 }
 
 #[test]
-fn flags_and_files_are_checked_at_start() {
-    let fixture = fixture();
-    let (tokens, key) = (fixture.tokens.as_str(), fixture.key.as_str());
+fn settings_and_files_are_checked_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = key_file(dir.path());
+    let tokens = tokens();
+    let reader = token("reader", "");
 
-    // Флаги HTTP-режима без --http и флаги stdio с --http — ошибки разбора.
-    for args in [
-        &["--listen", "127.0.0.1:1"][..],
-        &["--access-tokens", tokens],
-        &["--key-file", key],
-        &["--http", "--status"],
-        &["--http", "--dynamic-toolsets"],
-        &["--http", "--allow-path", "/tmp"],
-        &["--http", "--key-id", "x"],
-        &["--push-file", "push.json"],
+    for (text, expected) in [
+        ("access = \"write\"\n".to_owned(), "no access tokens"),
+        // Токен с записью при сервере только на чтение — ошибка, а не понижение.
+        (tokens.clone(), "token `writer` has access `write`"),
+        (format!("profil = \"x\"\n{reader}"), "unknown field"),
+        // Локальных файлов и наборов по запросу в HTTP-режиме нет.
+        (format!("allow_path = [\"/tmp\"]\n{reader}"), "allow_path"),
+        (
+            format!("dynamic_toolsets = true\n{reader}"),
+            "dynamic_toolsets",
+        ),
+        (
+            token("reader", "toolsets = [\" \"]"),
+            "token `reader`: `toolsets` is empty",
+        ),
     ] {
-        assert!(try_parse(args).is_err(), "{args:?}");
+        let err = HttpFile::parse(&text, &HTTP_SPEC).unwrap_err().to_string();
+        assert!(err.contains(expected), "{text}: {err}");
     }
 
-    let err = load(&["--http"]).err().unwrap().to_string();
-    assert!(err.contains("--access-tokens"), "{err}");
-    // Токен с записью при сервере только на чтение — ошибка, а не понижение.
-    let err = format!(
-        "{:#}",
-        load(&["--http", "--access-tokens", tokens, "--key-file", key])
-            .err()
-            .unwrap()
-    );
-    assert!(err.contains("token `writer` has access `write`"), "{err}");
-
-    // Ключ из хранилища: без каталога профилей — подсказка про --key-file.
-    let err = format!(
-        "{:#}",
-        load(&["--http", "--access-tokens", tokens, "--allow-write"])
-            .err()
-            .unwrap()
-    );
-    assert!(err.contains("--key-file"), "{err}");
+    for (text, expected) in [
+        // Ключ из профиля, а каталога профилей нет — подсказка про `key_file`.
+        (reader.clone(), "`key_file`"),
+        (format!("{}{reader}", push_file(dir.path())), "`key_file`"),
+        (
+            format!("key_id = \"1\"\n{reader}"),
+            "`key_id` is used only with `key_file`",
+        ),
+        (format!("profile = \"a/b\"\n{key}{reader}"), "a/b"),
+        (
+            format!("{key}toolsets = [\"nope\"]\n{reader}"),
+            "unknown toolset `nope`",
+        ),
+        (
+            format!("{key}{}", token("reader", "toolsets = [\"nope\"]")),
+            "token `reader`: unknown toolset `nope`",
+        ),
+        (
+            format!("{key}tools_file = [\"/no/tools.toml\"]\n{reader}"),
+            "/no/tools.toml",
+        ),
+    ] {
+        let err = load_error(&text);
+        assert!(err.contains(expected), "{text}: {err}");
+        assert_no_secrets(&err);
+    }
 
     // Ключ, открытый другим пользователям, — ошибка запуска.
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let err = format!(
-            "{:#}",
-            load(&[
-                "--http",
-                "--access-tokens",
-                tokens,
-                "--key-file",
-                key,
-                "--allow-write"
-            ])
-            .err()
-            .unwrap()
-        );
+        let path = dir.path().join("rustore-key.json");
+        let chmod = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        chmod(0o644);
+        let err = load_error(&format!("{key}{reader}"));
         assert!(err.contains("accessible by other users"), "{err}");
         assert_no_secrets(&err);
-        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        chmod(0o600);
     }
 
-    let setup = load(&[
-        "--http",
-        "--access-tokens",
-        tokens,
-        "--key-file",
-        key,
-        "--allow-write",
-    ])
-    .unwrap();
+    let setup = load(&format!("access = \"write\"\n{key}{tokens}")).unwrap();
     assert_eq!(setup.listen.to_string(), DEFAULT_LISTEN);
     assert_eq!(setup.http.max_request_bytes, DEFAULT_MAX_REQUEST_BYTES);
     assert_eq!(setup.options.max_access, AccessLevel::Write);
     assert!(!setup.options.local_machine);
     assert!(setup.config.tokens.is_some());
+    assert_eq!(setup.config.timeout, Duration::from_secs(60));
+    assert_eq!(setup.config.max_response_bytes, 262_144);
     // В логах запуска — только имена токенов.
     let debug = format!("{:?}", setup.tokens);
     assert!(debug.contains("reader") && !debug.contains(&hash_hex(&access_token("reader"))));
@@ -539,49 +532,305 @@ fn flags_and_files_are_checked_at_start() {
         clients.servers[1].options().toolsets,
         Some(vec![first_toolset().to_owned()])
     );
+
+    // Поля файла доходят до сервера; наборы файла — по умолчанию для токенов.
+    let setup = load(&format!(
+        "listen = \"127.0.0.1:1234\"\nallowed_hosts = [\"mcp.example:443\"]\n\
+         toolsets = [\"reviews\"]\ntimeout = 600\nmax_response_bytes = 1024\n\
+         max_request_bytes = 2048\n{key}{reader}"
+    ))
+    .unwrap();
+    assert_eq!(setup.listen.to_string(), "127.0.0.1:1234");
+    assert!(
+        setup
+            .http
+            .allowed_hosts
+            .contains(&"mcp.example:443".to_owned())
+    );
+    assert_eq!(setup.http.max_request_bytes, 2048);
+    assert_eq!(setup.config.timeout, Duration::from_secs(600));
+    assert_eq!(setup.config.max_response_bytes, 1024);
+    assert_eq!(
+        setup.clients().unwrap().servers[0].options().toolsets,
+        Some(vec!["reviews".to_owned()])
+    );
 }
 
-/// Push в HTTP-режиме: файл секрета `--push-file` с теми же проверками прав; с `--key-file`
-/// без него push нет, системное хранилище не читается.
+/// keyId из поля `key_id` нужен, когда в файле только приватный ключ.
+#[test]
+fn key_id_completes_a_bare_key_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bare-key");
+    std::fs::write(&path, testing::private_key_base64()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let text = format!("key_file = {path:?}\n{}", token("reader", ""));
+    let err = load_error(&text);
+    assert!(err.contains("`key_id`"), "{err}");
+    assert_no_secrets(&err);
+    load(&format!("key_id = \"{}\"\n{text}", testing::TEST_KEY_ID)).unwrap();
+}
+
+/// Push в HTTP-режиме: файл секрета `push_file` с теми же проверками прав; с `key_file` без
+/// него push нет, системное хранилище не читается.
 #[test]
 fn push_file_is_read_like_the_key_file() {
     use std::os::unix::fs::PermissionsExt;
 
-    let fixture = fixture();
-    let (tokens, key) = (fixture.tokens.as_str(), fixture.key.as_str());
-    let service_token = "push-service-token-abcdef0123456789";
-    let push = fixture._dir.path().join("push.json");
-    std::fs::write(
-        &push,
-        json!({"projectId": "myproject-b5ae1", "serviceToken": service_token}).to_string(),
-    )
-    .unwrap();
-    std::fs::set_permissions(&push, std::fs::Permissions::from_mode(0o400)).unwrap();
-    let push = push.to_str().unwrap();
-    let base = [
-        "--http",
-        "--access-tokens",
-        tokens,
-        "--key-file",
-        key,
-        "--allow-write",
-    ];
-
-    let setup = load(&base).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = key_file(dir.path());
+    let setup = load(&format!("{key}{}", token("reader", ""))).unwrap();
     assert!(setup.config.push.is_none());
 
-    let mut args = base.to_vec();
-    args.extend(["--push-file", push]);
-    let setup = load(&args).unwrap();
+    let text = format!("{key}{}{}", push_file(dir.path()), token("reader", ""));
+    let setup = load(&text).unwrap();
     let config = setup.config.push.as_ref().unwrap();
-    assert_eq!(config.project_id, "myproject-b5ae1");
-    assert!(!format!("{config:?}").contains(service_token));
+    assert_eq!(config.project_id, FILE_PUSH);
+    assert!(!format!("{config:?}").contains(PUSH_TOKEN));
 
+    let push = dir.path().join("push.json");
     std::fs::set_permissions(push, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let err = format!("{:#}", load(&args).err().unwrap());
+    let err = load_error(&text);
     assert!(err.contains("push file"), "{err}");
     assert!(err.contains("accessible by other users"), "{err}");
-    assert!(!err.contains(service_token), "{err}");
+    assert!(!err.contains(PUSH_TOKEN), "{err}");
+}
+
+/// Профиль `team` с правом записи, ключом и push и с настройками stdio, которые в
+/// HTTP-режиме не действуют.
+fn team_profile(dir: &Path) -> (ProfileRepo, MemoryStore, ProfileAccess) {
+    let access = ProfileAccess::new(Level::Write, Vec::new());
+    let repo = ProfileRepo::in_dir(dir.join("config"));
+    let mut settings = ProfileSettings {
+        packages: vec!["com.example.app".into()],
+        ..ProfileSettings::default()
+    };
+    settings.set_config(&ProfileConfig {
+        access: access.clone(),
+        toolsets: vec!["catalog".into()],
+        dynamic_toolsets: true,
+        tools_file: vec![dir.join("missing.toml")],
+        limits: Limits {
+            timeout: Some(7),
+            max_response_bytes: Some(7),
+            log_level: Some("trace".into()),
+        },
+    });
+    repo.upsert("team", settings).unwrap();
+    let store = MemoryStore::new();
+    store.set("team", &testing::api_key()).unwrap();
+    let push = PushCredentials::new(PROFILE_PUSH, PUSH_TOKEN).unwrap();
+    store.set_push("team", &push).unwrap();
+    (repo, store, access)
+}
+
+fn push_project(setup: &HttpSetup) -> Option<&str> {
+    setup
+        .config
+        .push
+        .as_ref()
+        .map(|push| push.project_id.as_str())
+}
+
+/// Ключ из профиля — с push из профиля или из файла — только с правами профиля.
+#[test]
+fn access_is_limited_by_the_profile_of_the_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, store, access) = team_profile(dir.path());
+    let push = push_file(dir.path());
+    let levels = |setup: &HttpSetup| -> Vec<AccessLevel> {
+        setup
+            .variants
+            .iter()
+            .map(|variant| variant.access)
+            .collect()
+    };
+    for (files, project) in [("", PROFILE_PUSH), (push.as_str(), FILE_PUSH)] {
+        let load = |level: &str, approvals: &Approvals| {
+            let text = format!(
+                "access = \"{level}\"\nprofile = \"team\"\n{files}{}",
+                tokens()
+            );
+            HttpSetup::load(parse(&text), &store, Some(&repo), Some(approvals))
+        };
+
+        // Не одобрено: только чтение, в том числе у токенов.
+        let approvals = Approvals::default();
+        let setup = load("write", &approvals).unwrap();
+        let warning = setup.warning.as_deref().unwrap();
+        assert!(warning.contains("profile `team`"), "{warning}");
+        assert!(warning.contains("rustore-mcp ui"), "{warning}");
+        assert_eq!(setup.options.max_access, AccessLevel::Read);
+        assert_eq!(levels(&setup), [AccessLevel::Read; 2]);
+        assert_eq!(push_project(&setup), Some(project));
+        for server in setup.clients().unwrap().servers {
+            assert_eq!(server.options().max_access, AccessLevel::Read);
+        }
+
+        // Одобрено другому профилю — то же самое.
+        approvals.save("other", &access).unwrap();
+        let setup = load("write", &approvals).unwrap();
+        assert_eq!(setup.options.max_access, AccessLevel::Read);
+
+        // Одобрено: права файла действуют, остальные настройки stdio — нет.
+        approvals.save("team", &access).unwrap();
+        let setup = load("write", &approvals).unwrap();
+        assert_eq!(setup.warning, None);
+        assert_eq!(setup.options.max_access, AccessLevel::Write);
+        assert_eq!(levels(&setup), [AccessLevel::Read, AccessLevel::Write]);
+        assert_eq!(setup.options.packages, ["com.example.app"]);
+        assert_eq!(setup.options.toolsets, None);
+        assert!(!setup.options.dynamic_toolsets);
+        assert!(setup.options.custom_tools.is_empty());
+        assert_eq!(setup.config.timeout, Duration::from_secs(60));
+        assert_eq!(setup.config.max_response_bytes, 262_144);
+
+        // Больше, чем в профиле, — ошибка, даже если одобрено больше.
+        let more = ProfileAccess::new(Level::Destructive, Vec::new());
+        approvals.save("team", &more).unwrap();
+        let err = load("destructive", &approvals).err().unwrap();
+        let err = format!("{err:#}");
+        assert!(err.contains("asks for more than profile"), "{err}");
+
+        // Хранилище недоступно — только чтение.
+        let broken = Approvals {
+            broken: true,
+            ..Approvals::default()
+        };
+        let setup = load("write", &broken).unwrap();
+        assert!(setup.warning.is_some());
+        assert_eq!(setup.options.max_access, AccessLevel::Read);
+        assert_eq!(levels(&setup), [AccessLevel::Read; 2]);
+    }
+}
+
+#[test]
+fn access_is_checked_before_the_credentials_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, _, _) = team_profile(dir.path());
+    let reader = token("reader", "");
+    // В хранилище ключей пусто, файла push нет, наборы неверны: первой всё равно приходит
+    // ошибка о правах.
+    let load = |text: &str| {
+        let approvals = Approvals::default();
+        let keys = MemoryStore::new();
+        let setup = HttpSetup::load(parse(text), &keys, Some(&repo), Some(&approvals));
+        format!("{:#}", setup.err().unwrap())
+    };
+    for files in ["", "push_file = \"/no/push.json\"\n"] {
+        let err = load(&format!(
+            "access = \"destructive\"\nprofile = \"team\"\ntoolsets = [\"nope\"]\n\
+             {files}{reader}"
+        ));
+        assert!(err.contains("asks for more than profile"), "{err}");
+        // Профиль без настроек (и профиль по умолчанию) — только чтение.
+        let err = load(&format!("access = \"write\"\n{files}{reader}"));
+        assert!(err.contains("profile `default`"), "{err}");
+        assert!(err.contains("asks for more than profile"), "{err}");
+        let err = load(&format!("{files}{reader}"));
+        assert!(err.contains("cannot load profile `default`"), "{err}");
+    }
+}
+
+/// Ключ из файла — с push из файла или без push: профиль даёт только имена пакетов, его
+/// права и одобрение не нужны.
+#[test]
+fn access_of_the_file_is_enough_without_credentials_of_a_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, store, _) = team_profile(dir.path());
+    let key = key_file(dir.path());
+    let push = push_file(dir.path());
+    let broken = Approvals {
+        broken: true,
+        ..Approvals::default()
+    };
+    // push профиля `team` есть, но с `key_file` не берётся никогда.
+    for (push, project) in [("", None), (push.as_str(), Some(FILE_PUSH))] {
+        for approvals in [&Approvals::default(), &broken] {
+            let text = format!(
+                "access = \"destructive\"\nprofile = \"team\"\n{key}{push}{}",
+                tokens()
+            );
+            let setup = HttpSetup::load(parse(&text), &store, Some(&repo), Some(approvals));
+            let setup = setup.unwrap();
+            assert_eq!(setup.warning, None);
+            assert_eq!(setup.options.max_access, AccessLevel::Destructive);
+            assert_eq!(setup.variants[1].access, AccessLevel::Write);
+            assert_eq!(setup.options.packages, ["com.example.app"]);
+            assert_eq!(push_project(&setup), project);
+        }
+    }
+}
+
+#[test]
+fn custom_tools_come_only_from_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = key_file(dir.path());
+    let repo = ProfileRepo::in_dir(dir.path());
+    // `tools.toml` пользователя не читается, даже сломанный.
+    std::fs::write(dir.path().join("tools.toml"), "broken").unwrap();
+    let mine = dir.path().join("my.toml");
+    std::fs::write(&mine, crate::cli::tools::tests::SAMPLE).unwrap();
+    let load =
+        |text: &str| HttpSetup::load(parse(text), &MemoryStore::new(), Some(&repo), None).unwrap();
+    let reader = token("reader", "");
+    let setup = load(&format!("{key}{reader}"));
+    assert!(setup.options.custom_tools.is_empty());
+    let setup = load(&format!("{key}tools_file = [{mine:?}]\n{reader}"));
+    assert_eq!(setup.options.custom_tools.len(), 2);
+    setup.clients().unwrap();
+}
+
+#[test]
+fn equal_tokens_share_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = [
+        key_file(dir.path()),
+        token("a", "toolsets = [\"apps\"]"),
+        token("b", "toolsets = [\" apps \"]"),
+        token("c", ""),
+    ]
+    .concat();
+    let setup = load(&text).unwrap();
+    assert_eq!(setup.variants[0], setup.variants[1]);
+    assert_ne!(setup.variants[0], setup.variants[2]);
+    assert_eq!(setup.clients().unwrap().servers.len(), 3);
+}
+
+#[test]
+fn example_config_is_valid() {
+    let text = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../http.example.toml"
+    ));
+    let file = parse(text);
+    assert_eq!(file.config.access, ProfileAccess::read_only());
+    assert_eq!(file.allowed_hosts, ["rustore-mcp"]);
+    assert_eq!(
+        file.service.key_file.as_deref(),
+        Some(Path::new("/run/secrets/rustore-key"))
+    );
+    assert_eq!(file.tokens.clients().count(), 1);
+
+    // Закомментированные поля тоже верны (право записи токену — при праве записи сервера).
+    let is_field = |line: &str| {
+        line.split_once(" = ")
+            .is_some_and(|(name, _)| name.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+    };
+    let enabled: Vec<&str> = text
+        .lines()
+        .map(|line| match line.strip_prefix("# ") {
+            Some(field) if is_field(field) => field,
+            _ => line,
+        })
+        .collect();
+    let enabled = enabled
+        .join("\n")
+        .replacen("access = \"read\"", "access = \"write\"", 1);
+    let file = parse(&enabled);
+    assert_eq!(file.config.access.level, Level::Write);
+    assert!(file.service.push_file.is_some() && file.service.key_id.is_some());
 }
 
 #[test]

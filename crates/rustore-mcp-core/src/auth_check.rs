@@ -145,7 +145,7 @@ impl AccessReport {
 /// Итог раздела.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SectionReport {
-    /// Slug набора инструментов (`--toolsets`).
+    /// Slug набора инструментов.
     pub toolset: &'static str,
     /// Раздел справочника RuStore API.
     pub section: &'static str,

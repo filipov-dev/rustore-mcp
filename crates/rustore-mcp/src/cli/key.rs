@@ -4,8 +4,8 @@
 //! Формат файла — JSON `{"key_id": "…", "client_secret": "…"}`, где `client_secret` —
 //! приватный ключ строкой Base64 (DER PKCS#8, как его показывает консоль RuStore). Это файл
 //! `credentialsPath` Gradle-плагина публикации RuStore; скрипты и fastlane читают из него
-//! поля (`jq -r .client_secret`), а `auth login --key-file` и `serve --http --key-file`
-//! принимают его как есть. В хранилище ключ лежит в том же виде, только с полями `keyId` и
+//! поля (`jq -r .client_secret`), а `auth login --key-file` и поле `key_file` файла
+//! настроек HTTP-режима принимают его как есть. В хранилище ключ лежит в том же виде, только с полями `keyId` и
 //! `privateKey`.
 //!
 //! Ключ пишется в новый файл `rustore-credentials.json` с правами 0600 в новом каталоге с

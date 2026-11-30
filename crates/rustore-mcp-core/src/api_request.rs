@@ -1,7 +1,7 @@
 //! Инструмент `api_request`: запрос к произвольному пути RuStore API.
 //!
 //! Это запасной выход для операций, которых нет среди сгенерированных инструментов или
-//! которые отключены наборами (`--toolsets` его не ограничивают). Границы безопасности
+//! которые отключены наборами (наборы его не ограничивают). Границы безопасности
 //! те же, что у остальных инструментов:
 //!
 //! - путь только относительный, `/public/…`, и проходит `validate_relative_path`; query
@@ -607,7 +607,7 @@ mod tests {
         assert!(message.contains("`destructive` access for"), "{message}");
         assert!(!message.contains("/etc/x"), "{message}");
 
-        // HTTP-сервер: уровень задают флаги оператора.
+        // HTTP-сервер: права — в его файле настроек.
         let message = prepare(
             &args(json!({"method": "DELETE", "path": feedback})),
             read,
@@ -616,7 +616,7 @@ mod tests {
         .unwrap_err()
         .message()
         .to_owned();
-        assert!(message.contains("--allow-destructive"), "{message}");
+        assert!(message.contains("HTTP config file"), "{message}");
 
         // Удаление черновика версии — запись, а не удаление.
         let draft = format!("{APP}/version/7");

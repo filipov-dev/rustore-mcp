@@ -138,7 +138,7 @@ impl PushCredentials {
         Zeroizing::new(serde_json::to_string(&stored).unwrap_or_default())
     }
 
-    /// Учётные данные из значения хранилища или файла секрета (`serve --http --push-file`).
+    /// Учётные данные из значения хранилища или файла секрета (`push_file` HTTP-режима).
     pub fn from_stored(text: &str) -> Result<Self, PushCredentialsError> {
         let stored: StoredPush =
             serde_json::from_str(text).map_err(|_| PushCredentialsError::Stored)?;

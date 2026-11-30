@@ -4,9 +4,9 @@
 //! Файл пользователя `tools.toml` лежит в каталоге конфигурации рядом с `profiles.toml`
 //! (`~/.config/rustore-mcp/tools.toml`, с учётом `XDG_CONFIG_HOME` и `%APPDATA%`) и читается
 //! в stdio-режиме всегда, если он есть. Другие файлы (например, из репозитория проекта) —
-//! только по явному `--tools-file`: файл из клонированного репозитория — недоверенный ввод и
-//! не должен молча добавлять инструменты. HTTP-режим читает только `--tools-file`: он
-//! собирается из флагов, без каталога конфигурации.
+//! только из настроек профиля (`tools_file`): файл из клонированного репозитория —
+//! недоверенный ввод и не должен молча добавлять инструменты. HTTP-режим читает только
+//! файлы из `tools_file` своего файла настроек.
 //!
 //! Проверку определений и имён выполняет ядро (`rustore_mcp_core::custom_tools`).
 
@@ -17,43 +17,53 @@ use clap::{Args, Subcommand};
 use rustore_mcp_core::custom_tools::check_names;
 use rustore_mcp_core::{CustomTool, CustomToolsFile, access_name};
 
-use crate::profiles::ProfileRepo;
+use crate::profiles::{DEFAULT_PROFILE, ProfileRepo};
 
 /// Имя файла пользовательских инструментов в каталоге конфигурации.
 pub const TOOLS_FILE: &str = "tools.toml";
 
 #[derive(Debug, Subcommand)]
 pub enum ToolsCommand {
-    /// List the custom tools defined in the user file and in --tools-file files.
+    /// List the custom tools of the profile: from the user file and from its tools files.
     List(FilesArgs),
-    /// Validate custom tool files: operations, fixed arguments, `jq` filters and names.
+    /// Validate the custom tool files of the profile: operations, fixed arguments, `jq`
+    /// filters and names.
     Check(FilesArgs),
 }
 
 #[derive(Debug, Args)]
 #[command(after_help = "\
 The user file tools.toml next to profiles.toml (~/.config/rustore-mcp/tools.toml) is always \
-read when it exists. Pass the same --tools-file options as to `serve` to include more files.")]
+read when it exists. More files are set for the profile with `rustore-mcp ui` (tab 2, Settings, \
+key `t`).")]
 pub struct FilesArgs {
-    /// Additional custom tools file, as passed to `serve --tools-file`. Repeatable.
-    #[arg(long, value_name = "PATH")]
-    pub tools_file: Vec<PathBuf>,
+    /// Profile whose custom tools files are read.
+    #[arg(long, default_value = DEFAULT_PROFILE)]
+    pub profile: String,
 }
 
 pub fn run(command: ToolsCommand) -> anyhow::Result<()> {
     let repo = ProfileRepo::open_default()?;
-    let default = user_tools_file(&repo);
     match command {
-        ToolsCommand::List(args) => {
-            let tools = load(Some(&default), &args.tools_file)?;
-            print!("{}", render(&tools, &default));
-        }
-        ToolsCommand::Check(args) => {
-            let tools = load(Some(&default), &args.tools_file)?;
-            print!("{}", check_report(&tools, &default, &args.tools_file));
-        }
+        ToolsCommand::List(args) => print!("{}", list(&args.profile, &repo)?),
+        ToolsCommand::Check(args) => print!("{}", check(&args.profile, &repo)?),
     }
     Ok(())
+}
+
+/// `tools list`: пользовательские инструменты профиля.
+fn list(profile: &str, repo: &ProfileRepo) -> anyhow::Result<String> {
+    let files = repo.settings(profile)?.tools_file;
+    let default = user_tools_file(repo);
+    Ok(render(&load(Some(&default), &files)?, &default))
+}
+
+/// `tools check`: файлы пользовательских инструментов профиля.
+fn check(profile: &str, repo: &ProfileRepo) -> anyhow::Result<String> {
+    let files = repo.settings(profile)?.tools_file;
+    let default = user_tools_file(repo);
+    let tools = load(Some(&default), &files)?;
+    Ok(check_report(&tools, &default, &files))
 }
 
 /// Файл пользователя: `tools.toml` в каталоге файла профилей.
@@ -130,8 +140,8 @@ fn render(tools: &[CustomTool], default: &Path) -> String {
         ));
     }
     out.push_str(
-        "\nTools above the server's access level (--allow-write, --allow-destructive) are not \
-         registered.\n",
+        "\nTools above the access level of the profile are not registered (see `rustore-mcp \
+         ui`).\n",
     );
     out
 }
@@ -166,12 +176,13 @@ fn check_report(tools: &[CustomTool], default: &Path, extra: &[PathBuf]) -> Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rustore_api::AccessLevel;
 
     use super::*;
+    use crate::profiles::ProfileSettings;
 
-    const SAMPLE: &str = r#"
+    pub(crate) const SAMPLE: &str = r#"
 [[tools]]
 name = "my_app_reviews"
 description = "Latest reviews of my app"
@@ -193,6 +204,40 @@ args = { packageName = "com.example.app" }
         let path = dir.join(name);
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn checks_files_of_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path().join("config"));
+        let text = list("ci", &repo).unwrap();
+        assert!(text.contains("No custom tools defined"), "{text}");
+        let text = check("ci", &repo).unwrap();
+        assert!(text.contains("does not exist"), "{text}");
+
+        let extra = write(dir.path(), "project.toml", SAMPLE);
+        let with_file = |path: PathBuf| ProfileSettings {
+            tools_file: vec![path],
+            ..ProfileSettings::default()
+        };
+        repo.upsert("ci", with_file(extra)).unwrap();
+        let text = check("ci", &repo).unwrap();
+        assert!(text.contains("project.toml: OK, 2 tool(s)"), "{text}");
+        assert!(text.contains("`rustore-mcp ui`"), "{text}");
+        assert!(list("ci", &repo).unwrap().contains("my_app_reviews"));
+        // Другой профиль этот файл не читает.
+        for text in [check("other", &repo), list("other", &repo)] {
+            let text = text.unwrap();
+            assert!(!text.contains("project.toml"), "{text}");
+            assert!(!text.contains("my_app_reviews"), "{text}");
+        }
+
+        repo.upsert("ci", with_file(dir.path().join("missing.toml")))
+            .unwrap();
+        for result in [check("ci", &repo), list("ci", &repo)] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("missing.toml"), "{err}");
+        }
     }
 
     #[test]
@@ -253,7 +298,7 @@ args = { packageName = "com.example.app" }
         let err = load(None, &[missing]).unwrap_err().to_string();
         assert!(err.contains("cannot read"), "{err}");
 
-        // Файл пользователя, переданный ещё и через `--tools-file`, читается один раз.
+        // Файл пользователя, указанный ещё и в настройках профиля, читается один раз.
         let user = write(dir.path(), "tools.toml", SAMPLE);
         assert_eq!(
             load(Some(&user), std::slice::from_ref(&user))

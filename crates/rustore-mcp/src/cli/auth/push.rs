@@ -141,9 +141,9 @@ pub fn login(
         credentials.masked_project_id()
     ));
     ui.say(&format!(
-        "Push tools are off by default: start the server with --toolsets push (plus \
-         --allow-destructive to send notifications), or `rustore-mcp connect --profile \
-         {profile} --toolsets push --allow-destructive`."
+        "Push tools are off by default: in `rustore-mcp ui`, profile `{profile}`, tab 2 \
+         (Settings), enable the toolset `push` and, to send notifications, set the access to \
+         destructive."
     ));
     if let Some(path) = &args.token_file {
         offer_to_delete_token_file(ui, path);
@@ -195,7 +195,7 @@ pub fn logout(store: &dyn KeyStore, ui: &mut dyn Ui, profile: &str) -> anyhow::R
     Ok(())
 }
 
-/// Строка `Push:` для `auth status` и `serve --status`. Ни токен, ни проект целиком не
+/// Строка `Push:` для `auth status` и `ui`. Ни токен, ни проект целиком не
 /// выводятся.
 pub fn describe(store: &dyn KeyStore, profile: &str) -> anyhow::Result<String> {
     Ok(match store.get_push(profile) {
@@ -255,7 +255,7 @@ mod tests {
         let text = ui.text();
         assert!(!text.contains(TOKEN), "{text}");
         assert!(!text.contains(PROJECT), "{text}");
-        assert!(text.contains("--toolsets push"), "{text}");
+        assert!(text.contains("`rustore-mcp ui`"), "{text}");
         // Без терминала файл не удаляется и вопроса нет.
         assert!(file.exists());
         assert!(ui.questions.is_empty());

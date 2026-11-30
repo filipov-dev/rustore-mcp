@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
 use super::{ServerSpec, is_own_command};
 use crate::ui::Ui;
@@ -44,9 +44,10 @@ pub struct PreviousEntry {
     pub own: bool,
 }
 
-/// Записывает `command` и `args` сервера в документ. Остальные записи не меняются; если
-/// `[mcp_servers.<имя>]` уже есть, таблица очищается и заполняется заново на том же месте
-/// (с теми же комментариями над заголовком).
+/// Записывает `command` и `args` сервера в документ. Остальные записи не меняются. Если
+/// запись `<имя>` уже есть, она остаётся на своём месте (с комментариями над заголовком): у
+/// своей записи прочие поля (`env`, таймауты, `enabled`) сохраняются, чужая заменяется
+/// целиком.
 pub fn apply_entry(
     doc: &mut DocumentMut,
     spec: &ServerSpec,
@@ -62,46 +63,75 @@ pub fn apply_entry(
         .as_table_mut()
         .context("`mcp_servers` in the Codex config is not a table; edit it manually")?;
 
-    let mut args = Array::new();
-    for arg in &spec.args {
-        args.push(arg.as_str());
-    }
-
-    let previous = match servers.get_mut(&spec.name) {
-        Some(Item::Table(table)) => {
+    let Some(item) = servers.get_mut(&spec.name) else {
+        servers.insert(&spec.name, new_entry(spec));
+        return Ok(None);
+    };
+    let previous = match item.as_table_like_mut() {
+        Some(entry) => {
             let previous = PreviousEntry {
-                keys: table.iter().map(|(key, _)| key.to_owned()).collect(),
-                own: table
-                    .get("command")
-                    .and_then(Item::as_str)
-                    .is_some_and(is_own_command),
+                keys: entry.iter().map(|(key, _)| key.to_owned()).collect(),
+                own: is_own_entry(entry),
             };
-            table.clear();
-            table.insert("command", value(spec.command.as_str()));
-            table.insert("args", value(args));
-            Some(previous)
-        }
-        Some(other) => {
-            let previous = PreviousEntry {
-                keys: vec![format!("<{}>", other.type_name())],
-                own: false,
-            };
-            *other = Item::Table(new_entry(spec, args));
-            Some(previous)
+            if !previous.own {
+                entry.clear();
+            }
+            set_command(entry, spec);
+            previous
         }
         None => {
-            servers.insert(&spec.name, Item::Table(new_entry(spec, args)));
-            None
+            let keys = vec![format!("<{}>", item.type_name())];
+            *item = new_entry(spec);
+            PreviousEntry { keys, own: false }
         }
     };
-    Ok(previous)
+    Ok(Some(previous))
 }
 
-fn new_entry(spec: &ServerSpec, args: Array) -> Table {
+/// Запускает ли запись `rustore-mcp`.
+fn is_own_entry(entry: &dyn TableLike) -> bool {
+    entry
+        .get("command")
+        .and_then(Item::as_str)
+        .is_some_and(is_own_command)
+}
+
+fn new_entry(spec: &ServerSpec) -> Item {
     let mut table = Table::new();
-    table.insert("command", value(spec.command.as_str()));
-    table.insert("args", value(args));
-    table
+    set_command(&mut table, spec);
+    Item::Table(table)
+}
+
+/// Меняет в записи только `command` и `args`. Одинаковые значения не переписываются: у них
+/// остаётся своё форматирование.
+fn set_command(entry: &mut dyn TableLike, spec: &ServerSpec) {
+    if entry.get("command").and_then(Item::as_str) != Some(spec.command.as_str()) {
+        set_value(entry, "command", spec.command.as_str().into());
+    }
+    let same_args = entry
+        .get("args")
+        .and_then(Item::as_array)
+        .is_some_and(|args| {
+            args.iter()
+                .map(Value::as_str)
+                .eq(spec.args.iter().map(|arg| Some(arg.as_str())))
+        });
+    if !same_args {
+        set_value(entry, "args", Array::from_iter(&spec.args).into());
+    }
+}
+
+/// Меняет значение поля, сохраняя комментарий в его строке.
+fn set_value(entry: &mut dyn TableLike, key: &str, mut new: Value) {
+    match entry.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) => {
+            *new.decor_mut() = old.decor().clone();
+            *old = new;
+        }
+        None => {
+            entry.insert(key, Item::Value(new));
+        }
+    }
 }
 
 /// Запись сервера в виде TOML для показа пользователю.
@@ -140,15 +170,18 @@ pub fn register(
     );
     let foreign = previous.as_ref().is_some_and(|previous| !previous.own);
     if let Some(previous) = &previous {
-        let whose = if previous.own {
-            "rustore-mcp"
+        let keys = previous.keys.join(", ");
+        message.push_str(&if previous.own {
+            format!(
+                "\n\nIt updates `command` and `args` of the existing `{name}` entry \
+                 (rustore-mcp; keys: {keys}) and keeps the rest."
+            )
         } else {
-            "another server, not rustore-mcp"
-        };
-        message.push_str(&format!(
-            "\n\nIt replaces the existing `{name}` entry ({whose}; keys: {}).",
-            previous.keys.join(", ")
-        ));
+            format!(
+                "\n\nIt replaces the existing `{name}` entry (another server, not \
+                 rustore-mcp; keys: {keys})."
+            )
+        });
     }
     ui.say(&message);
     if foreign {
@@ -180,7 +213,36 @@ pub fn register(
     Ok(true)
 }
 
-/// Проверка, которую делаем до ввода токена: Codex поддерживает только пользовательскую область.
+/// Меняет в своей записи только `command` и `args`: окружение, `enabled` и остальное
+/// остаются. Записи нет, или она запускает не `rustore-mcp`, — ошибка.
+pub fn repair(codex_home: &Path, spec: &ServerSpec) -> anyhow::Result<()> {
+    let path = config_path(codex_home);
+    let original =
+        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let mut doc: DocumentMut = original
+        .parse()
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    let entry = doc
+        .get_mut("mcp_servers")
+        .and_then(|servers| servers.get_mut(&spec.name))
+        .and_then(Item::as_table_like_mut)
+        .filter(|entry| is_own_entry(*entry))
+        .with_context(|| {
+            format!(
+                "{} has no MCP server `{}` that runs rustore-mcp",
+                path.display(),
+                spec.name
+            )
+        })?;
+    set_command(entry, spec);
+    let updated = doc.to_string();
+    if updated != original {
+        fs::write(&path, updated).with_context(|| format!("failed to write {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Проверка, которую делаем до ввода ключа: Codex поддерживает только пользовательскую область.
 pub fn ensure_scope(scope: super::Scope) -> anyhow::Result<()> {
     if scope != super::Scope::User {
         bail!("Codex supports only `--scope user` (config in $CODEX_HOME/config.toml)");
@@ -291,29 +353,101 @@ model = "gpt-5-mini"
     }
 
     #[test]
-    fn replaces_entry_and_preserves_everything_else() {
+    fn updates_own_entry_and_preserves_everything_else() {
         let mut doc: DocumentMut = EXISTING.parse().unwrap();
         let previous = apply_entry(&mut doc, &spec()).unwrap().unwrap();
         assert_eq!(previous.keys, ["command", "args", "env"]);
         assert!(previous.own);
 
-        assert_eq!(
-            doc.to_string(),
-            r#"# Codex config
-model = "gpt-5"  # inline comment
+        assert_eq!(doc.to_string(), updated_existing());
+    }
 
-[mcp_servers.legacy_store_mcp]
-url = "http://localhost:9903/mcp"
-bearer_token_env_var = "LEGACY_TOKEN"
+    /// [`EXISTING`] после записи [`spec`]: в своей записи меняются только команда и
+    /// аргументы.
+    fn updated_existing() -> String {
+        let updated = EXISTING
+            .replace(
+                "/opt/homebrew/bin/rustore-mcp",
+                "/usr/local/bin/rustore-mcp",
+            )
+            .replace("\"old\"", "\"codex\"");
+        assert!(updated.contains("env = { SOME ="));
+        assert_ne!(updated, EXISTING);
+        updated
+    }
 
-# our server
+    #[test]
+    fn own_entry_keeps_its_other_fields_and_comments() {
+        let old = r#"# ours
 [mcp_servers.rustore]
-command = "/usr/local/bin/rustore-mcp"
-args = ["serve", "--profile", "codex"]
+# installed by hand
+command = "/usr/local/bin/rustore-mcp"  # path
+args = ["serve", "--profile", "codex", "--allow-write"]  # old flags
+startup_timeout_sec = 30  # slow disk
 
-[profiles.fast]
-model = "gpt-5-mini"
-"#
+[mcp_servers.rustore.env]
+RUST_LOG = "info"  # logs
+"#;
+        let mut doc: DocumentMut = old.parse().unwrap();
+        assert!(apply_entry(&mut doc, &spec()).unwrap().unwrap().own);
+        assert_eq!(doc.to_string(), old.replace(", \"--allow-write\"", ""));
+
+        // Чужая запись заменяется целиком.
+        let foreign = old.replace("/usr/local/bin/rustore-mcp", "npx");
+        let mut doc: DocumentMut = foreign.parse().unwrap();
+        assert!(!apply_entry(&mut doc, &spec()).unwrap().unwrap().own);
+        let text = doc.to_string();
+        assert!(
+            !text.contains("env") && !text.contains("startup_timeout_sec"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn entry_with_the_same_command_is_not_reformatted() {
+        let old = r#"[mcp_servers]
+rustore = { command = "/usr/local/bin/rustore-mcp", args = [ "serve", "--profile", "codex" ], enabled = false }
+"#;
+        let mut doc: DocumentMut = old.parse().unwrap();
+        assert!(apply_entry(&mut doc, &spec()).unwrap().unwrap().own);
+        assert_eq!(doc.to_string(), old);
+    }
+
+    #[test]
+    fn repair_changes_only_the_command_of_own_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(dir.path());
+        assert!(repair(dir.path(), &spec()).is_err());
+        fs::write(&path, EXISTING).unwrap();
+        // Повторный вызов ничего не меняет.
+        for _ in 0..2 {
+            repair(dir.path(), &spec()).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), updated_existing());
+        }
+
+        // Чужая запись и запись, которой нет, не меняются и не создаются.
+        for name in ["legacy_store_mcp", "missing"] {
+            let target = ServerSpec {
+                name: name.into(),
+                ..spec()
+            };
+            let err = repair(dir.path(), &target).unwrap_err();
+            assert!(err.to_string().contains("has no MCP server"), "{err}");
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated_existing());
+
+        // Встроенная таблица тоже сохраняет остальные поля.
+        fs::write(
+            &path,
+            "[mcp_servers]\nrustore = { command = \"rustore-mcp\", args = [\"serve\", \"--allow-write\"], enabled = false }\n",
+        )
+        .unwrap();
+        repair(dir.path(), &spec()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(r#"args = ["serve", "--profile", "codex"]"#)
+                && text.contains("enabled = false"),
+            "{text}"
         );
     }
 
@@ -350,7 +484,8 @@ model = "gpt-5-mini"
             let text = ui.text();
             assert!(
                 text.contains(
-                    "replaces the existing `rustore` entry (rustore-mcp; keys: command, args, env)"
+                    "updates `command` and `args` of the existing `rustore` entry \
+                     (rustore-mcp; keys: command, args, env) and keeps the rest"
                 ),
                 "{text}"
             );

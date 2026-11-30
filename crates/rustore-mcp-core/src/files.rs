@@ -8,7 +8,7 @@
 //! - рабочий каталог процесса сервера (stdio-клиенты запускают сервер в каталоге проекта),
 //!   если это не корень файловой системы и не домашний каталог — они слишком широкие;
 //! - системный временный каталог;
-//! - каталоги `allow_path` профиля (флаг `--allow-path` их только сужает).
+//! - каталоги `allow_path` профиля.
 //!
 //! Временный каталог разрешён, чтобы работали подготовленные там файлы и скачивание во
 //! временные файлы; он общий для всех программ пользователя, поэтому это отмечено в `--help`
@@ -241,7 +241,7 @@ impl FilePolicy {
         }
         Err(FilePolicyError(format!(
             "`{original}` is outside the allowed directories ({}); the user can allow more \
-             directories for the server's profile with `rustore-mcp ui`",
+             directories for the server's profile in `rustore-mcp ui`",
             self.describe_roots()
         )))
     }

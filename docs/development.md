@@ -6,7 +6,7 @@
 | --- | --- |
 | `crates/rustore-api` | Спецификация RuStore API, генератор таблицы операций (`build.rs`, `build/`), исполнитель HTTP-запросов, ключ RuStore API и токен доступа (`src/key.rs`, `src/access.rs`), хранилище ключей (`src/auth.rs`). |
 | `crates/rustore-mcp-core` | MCP-инструменты: реестр, уровни доступа, наборы, `api_request`, `api_search`, составные инструменты (`src/composite/`), пользовательские инструменты, фильтр `jq`, вырезание учётных данных, политика файлов, инструкции сервера для агента. Не зависит от транспорта. |
-| `crates/rustore-mcp` | Бинарник: CLI (`serve`, `connect`, `auth`, `key exec`, `tools`) и транспорты stdio и HTTP (`src/cli/serve/http_server.rs`). |
+| `crates/rustore-mcp` | Бинарник: CLI (`connect`, `serve`, `auth`, `key exec`, `tools`, `call`, `ui`) и транспорты stdio и HTTP (`src/cli/serve/http_server.rs`). |
 
 ## Сборка и проверки
 

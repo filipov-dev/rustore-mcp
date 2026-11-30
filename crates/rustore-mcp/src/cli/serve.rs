@@ -1,287 +1,148 @@
-//! `rustore-mcp serve` — запуск MCP-сервера через stdio или HTTP (`--http`).
+//! `rustore-mcp serve` — запуск MCP-сервера через stdio или HTTP (`--http-config`,
+//! [`http_server`]: ключ на стороне сервера, клиенты приходят с токенами доступа).
 //!
 //! stdio: stdout занят протоколом MCP, всё остальное (логи, ошибки запуска) — только в stderr.
 //! Ключ RuStore API берётся только из профиля в системном хранилище; по нему сервер получает
 //! JWE-токен (обновляется по сроку и после 401, только в памяти). Переменные окружения ключ
 //! не задают.
 //!
-//! Права stdio-сервера (уровень доступа и каталоги `allow_path`) — из настроек профиля;
-//! флаги командной строки их только сужают, на macOS права сверх чтения ещё и должны быть
-//! одобрены владельцем ([`mcp_kit::approval`]). Старые регистрации с флагами доступа в
-//! пределах профиля запускаются как прежде.
-//!
-//! HTTP ([`http_server`]): ключ остаётся на сервере (профиль или файл секрета
-//! `--key-file`), клиенты присылают только свой токен доступа к MCP
-//! ([`access_tokens`]). Уровень доступа и наборы — флагами оператора и настройками токенов
-//! доступа (права профиля и одобрение к HTTP-режиму не относятся), локальные файлы
-//! выключены.
-//!
-//! `serve --status` печатает действующие настройки (профиль, ключ, уровень доступа, наборы,
-//! разрешённые каталоги) и выходит, не запуская сервер и не обращаясь к API.
+//! Все настройки сервера через stdio — из профиля ([`ServeSettings`]): права (на macOS — в
+//! пределах одобренных владельцем, [`mcp_kit::approval`]), наборы, файлы пользовательских
+//! инструментов, таймаут, предел ответа и логи. Меняет их только `rustore-mcp ui`.
+//! HTTP-режим настраивается своим файлом (см. [`http_server`]).
 //!
 //! Пользовательские инструменты ([`crate::cli::tools`]) читаются при запуске: в stdio — файл
-//! пользователя и `--tools-file`, в HTTP — только `--tools-file`. Фильтры `jq` выполняются в
-//! дочернем процессе этого бинарника ([`crate::cli::jq_worker`]).
+//! пользователя и `tools_file` профиля, в HTTP — только `tools_file` файла настроек. Фильтры
+//! `jq` выполняются в дочернем процессе этого бинарника ([`crate::cli::jq_worker`]).
 
-mod access_tokens;
 mod http_server;
 mod key_file;
 
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use clap::Args;
-use mcp_kit::approval::{self, ApprovalState, ApprovalStore, Resolved};
-use mcp_kit::{AccessRequest, ProfileAccess};
+use mcp_kit::approval::{self, ApprovalState, ApprovalStore};
+use mcp_kit::settings::ProfileConfig;
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
-use rustore_api::auth::{AuthError, KEYRING_SERVICE, KeyStore, KeyringStore};
+use rustore_api::auth::{AuthError, KeyStore, KeyringStore};
 use rustore_api::executor::{ApiClient, ClientConfig};
+use rustore_api::push::PushConfig;
 use rustore_api::{AccessLevel, ApiKey, KeyTokens};
 use rustore_mcp_core::{
-    ALL_TOOLSETS, FilePolicy, RuStoreServer, ServerOptions, ToolRegistry, access_name,
-    normalize_toolsets,
+    FilePolicy, RuStoreServer, ServerOptions, ToolRegistry, normalize_toolsets,
 };
 use tracing_subscriber::EnvFilter;
 
+use crate::cli::key::load_key;
 use crate::cli::{jq_worker, tools};
 use crate::clients::EXE_STEM;
-use crate::profiles::{
-    DEFAULT_PROFILE, ProfileRepo, ProfileSettings, load_profile_with, validate_profile_name,
-};
-use crate::ui::{TerminalUi, Ui};
+use crate::profiles::{DEFAULT_PROFILE, ProfileRepo, ProfileSettings};
 
-/// Таймаут запроса к API по умолчанию, секунды.
-pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
-/// Лимит тела ответа, возвращаемого агенту, по умолчанию: 256 KiB.
-pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 256 * 1024;
-/// Уровень логов в stderr, если не задан ни `--log-level`, ни `RUST_LOG`.
+/// Уровень логов в stderr, если не задан ни в настройках (`log_level`), ни в `RUST_LOG`.
 const DEFAULT_LOG_LEVEL: &str = "warn";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = "\
-Access: the access level and the extra directories (allow_path) are settings of the profile; \
-change them with `rustore-mcp ui` (or `rustore-mcp connect --allow-write`). --allow-write, \
---allow-destructive and --allow-path can only narrow them: asking for more than the profile \
-allows is an error. On macOS, access above read-only takes effect only after the owner \
-approved it on this Mac (`rustore-mcp ui` asks for Touch ID or the macOS password); without \
-the approval the server runs read-only and says so in stderr. --allow-destructive implies \
---allow-write. In HTTP mode the profile's access does not apply: --allow-write and \
---allow-destructive set the highest level of the server, and every access token gets at most \
-that.
+Settings: the access level, the extra directories (allow_path), toolsets, custom tools files, \
+the request timeout, the response limit and the log level are settings of the profile; change \
+them with `rustore-mcp ui` (tab 2, Settings) and restart the MCP client. \
+`rustore-mcp auth status` shows the settings in effect.
 
-Toolsets: --toolsets given on the command line wins; without it the setting saved for the \
-profile is used, otherwise the default toolsets. Use --toolsets all for every toolset; the \
-error for an unknown name lists the available ones.
+Access: read-only by default. Write access registers tools that create or modify data; \
+destructive access also registers tools that delete data or publish to users. On macOS, access \
+above read-only takes effect only after the owner approved it on this Mac (`rustore-mcp ui` \
+asks for Touch ID or the macOS password); without the approval the server runs read-only and \
+says so in stderr. Tools above the access level are not registered at all: calling them \
+explains which access they need.
 
-Dynamic toolsets: with --dynamic-toolsets (or the profile setting) the server starts with only \
-`api_search`, `api_request`, `list_toolsets`, `enable_toolset` and `disable_toolset`, plus the \
-toolsets given with --toolsets and the custom tools; the agent enables toolsets on demand and \
-the client is notified that the tool list changed. Use it with clients that load all tool \
-descriptions up front and reload the list on `notifications/tools/list_changed`. Not available \
-in HTTP mode, which keeps no sessions.
+Toolsets: without a choice in the profile the default toolsets are enabled: apps, releases, \
+reviews. With toolsets on demand the server starts with only `api_search`, `api_request`, \
+`list_toolsets`, `enable_toolset` and `disable_toolset` (plus the toolsets chosen in the \
+profile and the custom tools); the agent enables the toolsets it needs, and the client is \
+notified that the tool list changed. Use it with clients that load all tool descriptions up \
+front and reload the list on `notifications/tools/list_changed`.
 
 Response filter: every API tool and `api_request` accept an optional `jq` argument (jaq \
-dialect) applied to the JSON response after credentials are redacted; --max-response-bytes then \
-limits the filtered result. Filters run in a child process without environment, files or \
+dialect) applied to the JSON response after credentials are redacted; the response limit then \
+applies to the filtered result. Filters run in a child process without environment, files or \
 network, with a timeout.
 
 Custom tools: tools defined in tools.toml next to profiles.toml (~/.config/rustore-mcp/tools.toml) \
-are registered when the file exists; files from other places (for example, a project \
-repository) only with --tools-file. A custom tool calls one API operation with fixed arguments \
-and an optional `jq` filter, and has the access level of that operation. Check the files with \
-`rustore-mcp tools check`.
+are registered when the file exists; the profile can add more files. A custom tool calls one \
+API operation with fixed arguments and an optional `jq` filter, and has the access level of \
+that operation. Check the files with `rustore-mcp tools check`.
 
 RuStore API key: read only from the profile in the system keychain (the key ID and the private \
 key); store it with `rustore-mcp auth login`. The key is never read from environment variables \
-or command-line arguments. The server signs a token request with the key, keeps the JWE token \
-in memory only, renews it before it expires, and after HTTP 401 retries the request once with a \
-new token. Default package names of the profile (`auth login --package`) are shown to the agent.
+or command-line arguments (the only exception is `key_file` of HTTP mode, below). The server \
+signs a token request with the key, keeps the JWE token in memory only, renews it before it \
+expires, and after HTTP 401 retries the request once with a new token. Default package names \
+of the profile (`auth login --package`) are shown to the agent.
 
 Local files: file arguments of tools (uploads, `save_to` for downloads) must be inside the \
 server's working directory (unless it is the filesystem root or the home directory), the system \
-temp directory, or a directory of the profile's allow_path (narrowed by --allow-path). The temp directory is allowed for \
+temp directory, or an extra directory of the profile. The temp directory is allowed for \
 scratch files and downloads; other programs share it, so keep nothing private there. Paths are \
 checked after resolving `..` and symbolic links: a link that leads outside these directories is \
 rejected, and existing files are never overwritten.
 
-Logs go to stderr only (stdout carries the MCP protocol). The level comes from --log-level, \
-otherwise from RUST_LOG, otherwise `warn`.
+Logs go to stderr only (stdout carries the MCP protocol). The level comes from the log level \
+of the settings, otherwise from RUST_LOG, otherwise `warn`.
 
-HTTP mode (--http): the server listens on --listen (default 127.0.0.1:8766) and serves MCP at \
-/mcp (Streamable HTTP, stateless, JSON responses) and a health check at /health. The RuStore API \
-key stays on the server: from the keychain of --profile, or from a secret file given with \
---key-file (Unix only, mode 0600 or 0400, for Docker and Kubernetes secrets; add --key-id when \
-the file holds only the private key). Clients send only their access token in \
-`Authorization: Bearer <access token>`; --access-tokens names a TOML file with the SHA-256 of \
-every token, its name, access level (read, write or destructive, not above the server's flags) \
-and toolsets: \n\n  [[tokens]]\n  name = \"ci\"\n  sha256 = \"<64 hex characters>\"\n  access = \"read\"\n\n\
+HTTP mode (--http-config): all settings come from the TOML file, and settings of a profile \
+(access, toolsets, limits, custom tools, logs) are not used. The server listens on `listen` \
+(default 127.0.0.1:8766) and serves MCP at /mcp (Streamable HTTP, stateless, JSON responses) \
+and a health check at /health. Fields of the file: listen, allowed_hosts, allowed_origins, \
+max_request_bytes (default 1048576), access (read, write or destructive; default read), \
+toolsets, tools_file, timeout, max_response_bytes, log_level, profile, key_file, key_id, \
+push_file and [[tokens]]. The RuStore API key stays on the server: it comes from `profile` \
+(default `default`) or, in a container, from the secret file `key_file` (Unix only, mode 0600 \
+or 0400, for Docker and Kubernetes secrets; set `key_id` when the file holds only the private \
+key). Push credentials come from the secret file `push_file` (JSON {\"projectId\": ..., \
+\"serviceToken\": ...}), otherwise from the profile; with `key_file` only from `push_file`. \
+With any credentials of a profile, the access of the file must also be allowed for the profile \
+and, on macOS, approved. Clients send only their access token in \
+`Authorization: Bearer <access token>`; every [[tokens]] entry has name, sha256 (the SHA-256 of \
+the token), access (not above the access of the file; default read) and toolsets (default: \
+those of the file): \n\n  [[tokens]]\n  name = \"ci\"\n  sha256 = \"<64 hex characters>\"\n  access = \"read\"\n\n\
 Make a token with `openssl rand -hex 32` and its hash with `printf %s \"$TOKEN\" | sha256sum`. \
-Local files are disabled. The Host header must be a loopback name, the --listen address or an \
---allowed-host; browser requests are rejected unless their Origin is allowed with \
---allowed-origin. Outside loopback, put the server behind a TLS reverse proxy.")]
+Requests without a known token get HTTP 401. Local files and toolsets on demand are disabled. \
+The Host header must be a loopback name, the `listen` address or one of allowed_hosts (a name \
+for any port, or name:port); browser requests are rejected unless their Origin is in \
+allowed_origins (`:*` for any port). Outside loopback, put the server behind a TLS reverse \
+proxy.")]
 pub struct ServeArgs {
-    /// Profile with the RuStore API key [default: default]. With --http: the key of the
-    /// server, unless --key-file is given.
+    /// Profile with the RuStore API key and the settings [default: default].
     #[arg(long)]
     pub profile: Option<String>,
-    /// Limit the access to write (the profile must allow it). With --http: register tools
-    /// that create or modify data.
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Limit the access to destructive (the profile must allow it; implies --allow-write).
-    /// With --http: register tools that delete data or publish to users.
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Comma-separated toolsets to enable, or `all`. With --dynamic-toolsets: the toolsets
-    /// enabled at start.
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Load toolsets on demand: start with only the search, request and toolset tools, and
-    /// let the agent enable toolsets with `enable_toolset`. Not available with --http.
-    #[arg(long, conflicts_with = "http")]
-    pub dynamic_toolsets: bool,
-    /// Additional custom tools file (same format as ~/.config/rustore-mcp/tools.toml).
-    /// Repeatable. In HTTP mode only these files are read.
-    #[arg(long, value_name = "PATH")]
-    pub tools_file: Vec<PathBuf>,
-    /// Limit the extra directories of the profile to this one (it must be inside a
-    /// directory of the profile). Repeatable. Not available with --http.
-    #[arg(long, value_name = "DIR", conflicts_with = "http")]
-    pub allow_path: Vec<PathBuf>,
-    /// Timeout of one API request, in seconds.
-    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECS)]
-    pub timeout: u64,
-    /// Maximum size of an API response returned to the agent; larger responses are an error.
-    #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
-    pub max_response_bytes: usize,
-    /// Log level or filter for stderr, e.g. `info` or `rustore_mcp_core=debug`.
-    #[arg(long, value_name = "LEVEL")]
-    pub log_level: Option<String>,
-    /// Print the effective profile, key, access level and toolsets, then exit
-    /// without starting the server. Not available with --http.
-    #[arg(long, conflicts_with = "http")]
-    pub status: bool,
-    /// Serve MCP over HTTP instead of stdio; clients send an access token, the key stays on
-    /// the server.
-    #[arg(long)]
-    pub http: bool,
-    /// HTTP mode: TOML file with the SHA-256 of the clients' access tokens and their access
-    /// levels and toolsets.
-    #[arg(long, value_name = "PATH", requires = "http")]
-    pub access_tokens: Option<PathBuf>,
-    /// HTTP mode: secret file with the RuStore API key (Unix, mode 0600 or 0400) instead of
-    /// the keychain of --profile.
-    #[arg(long, value_name = "PATH", requires = "http")]
-    pub key_file: Option<PathBuf>,
-    /// HTTP mode: key ID for a --key-file that holds only the private key.
-    #[arg(long, value_name = "ID", requires = "key_file")]
-    pub key_id: Option<String>,
-    /// HTTP mode: secret file with the push project ID and service token, JSON
-    /// {"projectId": ..., "serviceToken": ...} (Unix, mode 0600 or 0400), instead of the
-    /// push credentials of --profile in the keychain. Needed for the `push` toolset with
-    /// --key-file.
-    #[arg(long, value_name = "PATH", requires = "http")]
-    pub push_file: Option<PathBuf>,
-    /// Address and port to listen on in HTTP mode [default: 127.0.0.1:8766].
-    #[arg(long, value_name = "IP:PORT", requires = "http")]
-    pub listen: Option<SocketAddr>,
-    /// Extra allowed Host header value in HTTP mode: a name (any port) or name:port.
-    /// Repeatable.
-    #[arg(long, value_name = "HOST", requires = "http")]
-    pub allowed_host: Vec<String>,
-    /// Browser Origin allowed in HTTP mode, e.g. http://localhost:6274 (`:*` for any port).
-    /// Repeatable. Requests without an Origin header are always allowed.
-    #[arg(long, value_name = "ORIGIN", requires = "http")]
-    pub allowed_origin: Vec<String>,
-    /// Maximum size of an MCP request body in HTTP mode; larger requests get HTTP 413
-    /// [default: 1048576].
-    #[arg(long, value_name = "BYTES", requires = "http")]
-    pub max_request_bytes: Option<usize>,
-}
-
-impl ServeArgs {
-    /// Аргументы stdio-сервера профиля без флагов (`call` и `ui` собирают сервер так же, как
-    /// `serve` без флагов).
-    pub fn local(profile: &str) -> Self {
-        Self {
-            profile: Some(profile.to_owned()),
-            allow_write: false,
-            allow_destructive: false,
-            toolsets: Vec::new(),
-            dynamic_toolsets: false,
-            tools_file: Vec::new(),
-            allow_path: Vec::new(),
-            timeout: DEFAULT_TIMEOUT_SECS,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            log_level: None,
-            status: false,
-            http: false,
-            access_tokens: None,
-            key_file: None,
-            key_id: None,
-            push_file: None,
-            listen: None,
-            allowed_host: Vec::new(),
-            allowed_origin: Vec::new(),
-            max_request_bytes: None,
-        }
-    }
-
-    fn profile(&self) -> &str {
-        self.profile.as_deref().unwrap_or(DEFAULT_PROFILE)
-    }
-
-    /// Что просят флаги доступа.
-    fn access_request(&self) -> AccessRequest {
-        AccessRequest::from_flags(
-            self.allow_write,
-            self.allow_destructive,
-            self.allow_path.clone(),
-        )
-    }
-
-    /// Проверка аргументов до обращения к хранилищу.
-    fn validate(&self) -> anyhow::Result<()> {
-        if self.timeout == 0 {
-            bail!("--timeout must be greater than 0");
-        }
-        if self.max_response_bytes == 0 {
-            bail!("--max-response-bytes must be greater than 0");
-        }
-        if self.max_request_bytes == Some(0) {
-            bail!("--max-request-bytes must be greater than 0");
-        }
-        validate_profile_name(self.profile())
-    }
+    /// Serve MCP over HTTP instead of stdio, with the settings from this TOML file. The
+    /// profile is a field of the file: do not combine with --profile.
+    #[arg(long, value_name = "FILE")]
+    pub http_config: Option<PathBuf>,
 }
 
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
-    init_logging(args.log_level.as_deref())?;
-    args.validate()?;
-    if args.http {
-        return http_server::run_from_args(&args).await;
+    if let Some(path) = &args.http_config {
+        if args.profile.is_some() {
+            bail!(
+                "--http-config cannot be used with --profile: name the profile in the file \
+                 (`profile = \"<name>\"`)"
+            );
+        }
+        return http_server::run_from_file(path).await;
     }
     let repo = ProfileRepo::open_default()?;
     let approvals = approval::platform_store(EXE_STEM);
-    if args.status {
-        return status(
-            &KeyringStore,
-            &repo,
-            approvals.as_deref(),
-            &args,
-            &mut TerminalUi,
-        );
-    }
-    let setup = Setup::load(&args, &KeyringStore, &repo, approvals.as_deref())?;
-    if let Some(warning) = &setup.warning {
-        eprintln!("{EXE_STEM}: {warning}");
-    }
+    let settings = ServeSettings::load(args.profile.as_deref(), &repo, approvals.as_deref())?;
+    settings.init_logging()?;
+    let setup = Setup::load(&settings, &KeyringStore, &repo)?;
+    settings.print_warning();
     tracing::info!(
-        profile = %setup.profile,
+        profile = %settings.name,
         access = ?setup.options.max_access,
         toolsets = ?setup.options.toolsets,
         dynamic_toolsets = setup.options.dynamic_toolsets,
@@ -298,68 +159,196 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Логи — только в stderr: stdout занят протоколом MCP.
-pub(crate) fn init_logging(level: Option<&str>) -> anyhow::Result<()> {
-    let filter = match level {
-        Some(level) => EnvFilter::try_new(level)
-            .map_err(|err| anyhow!("invalid --log-level `{level}`: {err}"))?,
-        None => {
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_LEVEL))
+/// Фильтр логов: из настроек (`log_level`), иначе `RUST_LOG`, иначе [`DEFAULT_LOG_LEVEL`].
+fn log_filter(level: Option<&str>) -> anyhow::Result<EnvFilter> {
+    match level {
+        Some(level) => {
+            EnvFilter::try_new(level).map_err(|err| anyhow!("invalid `log_level` `{level}`: {err}"))
         }
-    };
+        None => {
+            Ok(EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_LEVEL)))
+        }
+    }
+}
+
+/// Логи — только в stderr: stdout занят протоколом MCP.
+fn init_logging(level: Option<&str>) -> anyhow::Result<()> {
     // Повторная инициализация (тесты) не ошибка: остаётся первый подписчик.
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)
-        .with_env_filter(filter)
+        .with_env_filter(log_filter(level)?)
         .try_init();
     Ok(())
 }
 
+/// Настройки профиля, с которыми работает сервер через stdio (`serve`, `call`, `ui`).
+pub struct ServeSettings {
+    pub name: String,
+    /// Профиль, как он записан в `profiles.toml`.
+    pub profile: ProfileSettings,
+    /// Настройки сервера; права — действующие: записанные в профиле и одобренные (macOS).
+    pub config: ProfileConfig,
+    pub approval: ApprovalState,
+    /// Предупреждение для stderr: права профиля урезаны до одобренных.
+    pub warning: Option<String>,
+}
+
+impl ServeSettings {
+    /// Читает настройки профиля; одобренные права — из `approvals` (`None` на платформах
+    /// без одобрения). Ключ не читается.
+    pub fn load(
+        profile: Option<&str>,
+        repo: &ProfileRepo,
+        approvals: Option<&dyn ApprovalStore>,
+    ) -> anyhow::Result<Self> {
+        let name = profile.unwrap_or(DEFAULT_PROFILE);
+        let profile = repo.settings(name)?;
+        let mut config = profile.config();
+        let verified = approval::verify(approvals, name, &config.access)
+            .with_context(|| settings_error(name))?;
+        let warning = verified.warning(EXE_STEM, name);
+        config.access = verified.effective;
+        Ok(Self {
+            name: name.to_owned(),
+            profile,
+            config,
+            approval: verified.state,
+            warning,
+        })
+    }
+
+    /// Настройки для `call` и `ui`: включать наборы по запросу там некому.
+    pub fn for_console(mut self) -> anyhow::Result<Self> {
+        // Наборы профиля проверяются, даже если их заменяют все наборы.
+        toolsets(&self.config.toolsets).with_context(|| settings_error(&self.name))?;
+        self.config.toolsets = self.config.console_toolsets();
+        self.config.dynamic_toolsets = false;
+        Ok(self)
+    }
+
+    /// Что `serve` соберёт из этих настроек; ошибка — почему он не запустится.
+    pub fn preview(&self, repo: &ProfileRepo) -> anyhow::Result<Preview> {
+        Preview::new(&self.config, repo).with_context(|| settings_error(&self.name))
+    }
+
+    /// Настраивает логи процесса.
+    pub fn init_logging(&self) -> anyhow::Result<()> {
+        init_logging(self.config.limits.log_level.as_deref())
+            .with_context(|| settings_error(&self.name))
+    }
+
+    /// Печатает предупреждение об урезанных правах в stderr.
+    pub fn print_warning(&self) {
+        if let Some(warning) = &self.warning {
+            eprintln!("{EXE_STEM}: {warning}");
+        }
+    }
+}
+
+/// Начало сообщения об ошибке в настройках профиля.
+fn settings_error(profile: &str) -> String {
+    format!("invalid settings of profile `{profile}` (change them with `{EXE_STEM} ui`)")
+}
+
+/// Наборы из настроек; пусто — наборы по умолчанию (`None`).
+fn toolsets(names: &[String]) -> anyhow::Result<Option<Vec<String>>> {
+    let toolsets = normalize_toolsets(names).map_err(|err| anyhow!(err))?;
+    Ok((!toolsets.is_empty()).then_some(toolsets))
+}
+
+/// Настройки ядра из общих настроек профиля или файла HTTP-режима. Неверная настройка —
+/// ошибка: файл могли изменить руками. `user_tools` — `tools.toml` пользователя.
+fn server_options(
+    config: &ProfileConfig,
+    user_tools: Option<&Path>,
+) -> anyhow::Result<ServerOptions> {
+    config.validate().map_err(|err| anyhow!(err))?;
+    Ok(ServerOptions {
+        max_access: api_level(config.access.level),
+        toolsets: toolsets(&config.toolsets)?,
+        dynamic_toolsets: config.dynamic_toolsets,
+        custom_tools: tools::load(user_tools, &config.tools_file)?,
+        jq: jq_worker::current_runner(),
+        ..ServerOptions::default()
+    })
+}
+
+/// Клиент API с пределами из настроек, без ключа и push.
+fn client_config(config: &ProfileConfig) -> anyhow::Result<ClientConfig> {
+    let mut client = ClientConfig::new(None)
+        .map_err(|err| anyhow!("cannot configure the RuStore API client: {err}"))?;
+    client.timeout = Duration::from_secs(config.limits.timeout_secs());
+    client.max_response_bytes = config.limits.response_bytes();
+    Ok(client)
+}
+
+/// Что сервер соберёт из настроек профиля.
+pub struct Preview {
+    pub options: ServerOptions,
+    pub registry: ToolRegistry,
+    pub files: FilePolicy,
+}
+
+impl Preview {
+    /// Проверяет настройки профиля так же, как запуск `serve`, но без сети, ключа и
+    /// одобрения. Права — из `config`, как есть.
+    pub fn new(config: &ProfileConfig, repo: &ProfileRepo) -> anyhow::Result<Self> {
+        log_filter(config.limits.log_level.as_deref())?;
+        let options = server_options(config, Some(&tools::user_tools_file(repo)))?;
+        let registry = ToolRegistry::new(&options).map_err(|err| anyhow!(err))?;
+        let files =
+            FilePolicy::with_defaults(&config.access.allow_path).map_err(|err| anyhow!(err))?;
+        Ok(Self {
+            options,
+            registry,
+            files,
+        })
+    }
+}
+
 /// Всё, что нужно для запуска сервера: настройки ядра, политика файлов, клиент API и ключ.
 pub struct Setup {
-    pub profile: String,
     pub options: ServerOptions,
     pub files: FilePolicy,
     /// Настройки клиента API без источника токенов: его собирает [`Setup::server`] по
     /// `config.base_url` (тесты подменяют адрес до сборки).
     pub config: ClientConfig,
     pub key: ApiKey,
-    /// Предупреждение для stderr: права профиля урезаны до одобренных (macOS).
-    pub warning: Option<String>,
 }
 
 impl Setup {
-    /// Читает профиль (ключ — из `store`, одобренные права — из `approvals`) и собирает
-    /// настройки stdio-сервера.
+    /// Собирает сервер из настроек профиля и его учётных данных (ключ и push — из `store`).
     pub fn load(
-        args: &ServeArgs,
+        settings: &ServeSettings,
         store: &dyn KeyStore,
         repo: &ProfileRepo,
-        approvals: Option<&dyn ApprovalStore>,
     ) -> anyhow::Result<Self> {
-        args.validate()?;
-        let profile_name = args.profile();
-        let profile = load_profile_with(repo, store, profile_name)
-            .with_context(|| format!("cannot load profile `{profile_name}`"))?;
-        let resolved = resolve_access(args, &profile.settings, approvals)?;
-        let files =
-            FilePolicy::with_defaults(&resolved.access.allow_path).map_err(|err| anyhow!(err))?;
-        let mut options = effective_options(args, &profile.settings, &resolved.access)?;
-        options.custom_tools = tools::load(Some(&tools::user_tools_file(repo)), &args.tools_file)?;
-        options.jq = jq_worker::current_runner();
-        let mut config = ClientConfig::new(None)
-            .map_err(|err| anyhow!("cannot configure the RuStore API client: {err}"))?;
-        config.timeout = Duration::from_secs(args.timeout);
-        config.max_response_bytes = args.max_response_bytes;
-        config.push = load_push(store, profile_name)?;
+        let ServeSettings {
+            name,
+            profile,
+            config: saved,
+            ..
+        } = settings;
+        // Настройки проверяются до обращения к хранилищу ключей.
+        let options = server_options(saved, Some(&tools::user_tools_file(repo)))
+            .with_context(|| settings_error(name))?;
+        let files = FilePolicy::with_defaults(&saved.access.allow_path)
+            .map_err(|err| anyhow!(err))
+            .with_context(|| settings_error(name))?;
+        let key = load_key(store, name).with_context(|| format!("cannot load profile `{name}`"))?;
+        let mut config = client_config(saved)?;
+        config.push = load_push(store, name)?;
         Ok(Self {
-            profile: profile_name.to_owned(),
-            options,
+            options: ServerOptions {
+                profile: Some(name.clone()),
+                packages: profile.packages.clone(),
+                ..options
+            },
             files,
             config,
-            key: profile.key,
-            warning: resolved.verified.warning(EXE_STEM, profile_name),
+            key,
         })
     }
 
@@ -377,12 +366,9 @@ impl Setup {
 /// Учётные данные push профиля, если они сохранены (`auth push login`). Без них сервер
 /// работает как обычно, а инструменты набора `push` отвечают, как их настроить; испорченная
 /// запись тоже не мешает запуску.
-pub(crate) fn load_push(
-    store: &dyn KeyStore,
-    profile: &str,
-) -> anyhow::Result<Option<rustore_api::push::PushConfig>> {
+fn load_push(store: &dyn KeyStore, profile: &str) -> anyhow::Result<Option<PushConfig>> {
     match store.get_push(profile) {
-        Ok(credentials) => rustore_api::push::PushConfig::new(&credentials)
+        Ok(credentials) => PushConfig::new(&credentials)
             .map(Some)
             .map_err(|err| anyhow!("cannot configure the RuStore Push API client: {err}")),
         Err(AuthError::PushNotFound { .. }) => Ok(None),
@@ -391,47 +377,6 @@ pub(crate) fn load_push(
             Ok(None)
         }
     }
-}
-
-/// Откуда взят уровень доступа или наборы.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Source {
-    Flags,
-    Profile,
-    Default,
-}
-
-impl Source {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Flags => "from command-line flags",
-            Self::Profile => "from the profile",
-            Self::Default => "default",
-        }
-    }
-}
-
-/// Права сервера: права профиля, урезанные до одобренных (macOS), затем суженные флагами.
-/// Флаг сверх прав профиля — ошибка с подсказкой, где меняются права.
-fn resolve_access(
-    args: &ServeArgs,
-    settings: &ProfileSettings,
-    approvals: Option<&dyn ApprovalStore>,
-) -> anyhow::Result<Resolved> {
-    let profile = args.profile();
-    approval::resolve_with(
-        approvals,
-        profile,
-        &settings.access(),
-        &args.access_request(),
-    )
-    .map_err(|err| {
-        anyhow!(
-            "{err}. The access of a profile is changed with `rustore-mcp ui` \
-             (profile `{profile}`); registrations made by older versions with access flags are updated by \
-             `rustore-mcp connect`"
-        )
-    })
 }
 
 /// Уровень доступа ядра по уровню из mcp-kit.
@@ -443,175 +388,15 @@ pub fn api_level(level: mcp_kit::AccessLevel) -> AccessLevel {
     }
 }
 
-/// Откуда взяты права: из флагов (сужены), из профиля или по умолчанию (только чтение).
-fn access_source(args: &ServeArgs, settings: &ProfileSettings) -> Source {
-    let request = args.access_request();
-    if request.level.is_some() || !request.allow_path.is_empty() {
-        Source::Flags
-    } else if settings.access().is_read_only() {
-        Source::Default
-    } else {
-        Source::Profile
-    }
+/// Откуда берётся уровень логов, для `auth status`.
+pub fn log_level_text(level: Option<&str>) -> String {
+    level.map_or_else(
+        || format!("RUST_LOG, otherwise {DEFAULT_LOG_LEVEL}"),
+        str::to_owned,
+    )
 }
 
-/// Наборы: `--toolsets`, если задан, иначе из профиля; пусто — набор по умолчанию (`None`).
-fn effective_toolsets(
-    args: &ServeArgs,
-    settings: &ProfileSettings,
-) -> anyhow::Result<(Option<Vec<String>>, Source)> {
-    let cli = normalize_toolsets(&args.toolsets).map_err(|err| anyhow!(err))?;
-    if !cli.is_empty() {
-        return Ok((Some(cli), Source::Flags));
-    }
-    let saved =
-        normalize_toolsets(&settings.toolsets).map_err(|err| anyhow!("profile settings: {err}"))?;
-    Ok(if saved.is_empty() {
-        (None, Source::Default)
-    } else {
-        (Some(saved), Source::Profile)
-    })
-}
-
-fn effective_options(
-    args: &ServeArgs,
-    settings: &ProfileSettings,
-    access: &ProfileAccess,
-) -> anyhow::Result<ServerOptions> {
-    let (toolsets, _) = effective_toolsets(args, settings)?;
-    Ok(ServerOptions {
-        max_access: api_level(access.level),
-        toolsets,
-        // Флаг командной строки включает, без него — настройка профиля.
-        dynamic_toolsets: args.dynamic_toolsets || settings.dynamic_toolsets,
-        local_machine: true,
-        profile: Some(args.profile().to_owned()),
-        packages: settings.packages.clone(),
-        // Пользовательские инструменты и исполнитель `jq` заполняет `Setup::load`.
-        ..ServerOptions::default()
-    })
-}
-
-/// `serve --status`: действующие настройки сервера без запуска и без запросов к API.
-/// Ключ не выводится: печатается только keyId в маске.
-pub fn status(
-    store: &dyn KeyStore,
-    repo: &ProfileRepo,
-    approvals: Option<&dyn ApprovalStore>,
-    args: &ServeArgs,
-    ui: &mut dyn Ui,
-) -> anyhow::Result<()> {
-    args.validate()?;
-    let profile = args.profile();
-    let settings = repo.get(profile)?.unwrap_or_default();
-    let key = match store.get(profile) {
-        Ok(key) => Ok(Some(key)),
-        Err(AuthError::NotFound { .. }) => Ok(None),
-        Err(err @ AuthError::Corrupted { .. }) => Err(err.to_string()),
-        Err(err) => return Err(err.into()),
-    };
-    let resolved = resolve_access(args, &settings, approvals)?;
-    let access = api_level(resolved.access.level);
-    let access_source = access_source(args, &settings);
-    let (toolsets, toolsets_source) = effective_toolsets(args, &settings)?;
-    let tools_file = tools::user_tools_file(repo);
-    let options = ServerOptions {
-        max_access: access,
-        toolsets,
-        dynamic_toolsets: args.dynamic_toolsets || settings.dynamic_toolsets,
-        custom_tools: tools::load(Some(&tools_file), &args.tools_file)?,
-        local_machine: true,
-        profile: Some(profile.to_owned()),
-        packages: settings.packages.clone(),
-        ..ServerOptions::default()
-    };
-    let registry = ToolRegistry::new(&options).map_err(|err| anyhow!(err))?;
-    let files =
-        FilePolicy::with_defaults(&resolved.access.allow_path).map_err(|err| anyhow!(err))?;
-
-    ui.say(&format!("Profile:   {profile}"));
-    let key_ready = matches!(key, Ok(Some(_)));
-    match &key {
-        Ok(Some(key)) => ui.say(&format!(
-            "Key:       {} (RSA {} bits), stored in the system keychain (service \
-             `{KEYRING_SERVICE}`)",
-            key.key_id().masked(),
-            key.bits()
-        )),
-        Ok(None) => ui.say(&format!(
-            "Key:       not found; store it with `rustore-mcp auth login --profile {profile} \
-             --key-file <key-file>`"
-        )),
-        Err(err) => ui.say(&format!("Key:       {err}")),
-    }
-    ui.say(&format!(
-        "Push:      {}",
-        crate::cli::auth::push::describe(store, profile)?
-    ));
-    let packages = if settings.packages.is_empty() {
-        "-".to_owned()
-    } else {
-        settings.packages.join(", ")
-    };
-    ui.say(&format!("Packages:  {packages}"));
-    ui.say(&format!(
-        "Access:    {} ({}; {})",
-        access_name(access),
-        access_description(access),
-        access_source.label()
-    ));
-    ui.say(&format!(
-        "Approval:  {}",
-        approval_text(&resolved.verified.state)
-    ));
-    if let Some(warning) = resolved.verified.warning(EXE_STEM, profile) {
-        ui.say(&format!("Warning:   {warning}"));
-    }
-    let toolsets_text = if registry.enabled_toolsets().len() == rustore_api::spec::toolsets().len()
-    {
-        ALL_TOOLSETS.to_owned()
-    } else if registry.enabled_toolsets().is_empty() {
-        "none".to_owned()
-    } else {
-        registry.enabled_toolsets().join(",")
-    };
-    ui.say(&format!(
-        "Toolsets:  {toolsets_text} ({})",
-        toolsets_source.label()
-    ));
-    // В динамическом режиме это наборы при запуске (без выбора — ни одного), остальные
-    // агент включает сам.
-    let dynamic = match (args.dynamic_toolsets, settings.dynamic_toolsets) {
-        (true, _) => format!("on ({})", Source::Flags.label()),
-        (false, true) => format!("on ({})", Source::Profile.label()),
-        (false, false) => "off".to_owned(),
-    };
-    ui.say(&format!("Dynamic:   {dynamic}"));
-    ui.say(&format!("Tools:     {}", registry.len()));
-    let custom_registered = options
-        .custom_tools
-        .iter()
-        .filter(|tool| registry.get(&tool.name).is_some())
-        .count();
-    ui.say(&format!(
-        "Custom:    {} defined, {custom_registered} registered (user file: {}{})",
-        options.custom_tools.len(),
-        tools_file.display(),
-        if tools_file.exists() {
-            ""
-        } else {
-            ", not found"
-        }
-    ));
-    ui.say(&format!("Files:     {}", files.describe_roots()));
-    ui.say(&format!("Profiles:  {}", repo.path().display()));
-    if !key_ready {
-        ui.say("The server cannot start until the profile has a RuStore API key.");
-    }
-    Ok(())
-}
-
-/// Состояние одобрения для `serve --status`.
+/// Состояние одобрения для `auth status`.
 pub fn approval_text(state: &ApprovalState) -> String {
     match state {
         ApprovalState::NotRequired => {
@@ -629,17 +414,11 @@ pub fn approval_text(state: &ApprovalState) -> String {
     }
 }
 
-fn access_description(access: AccessLevel) -> &'static str {
-    match access {
-        AccessLevel::Read => "read tools only",
-        AccessLevel::Write => "read and write tools, no delete",
-        AccessLevel::Destructive => "read, write and delete tools",
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use mcp_kit::AccessLevel as Level;
+    use mcp_kit::ProfileAccess;
+    use mcp_kit::approval::testing::MemoryStore as Approvals;
     use rmcp::model::CallToolRequestParams;
     use rustore_api::auth::MemoryStore;
     use rustore_api::testing;
@@ -648,79 +427,16 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::ui::testing::ScriptedUi;
-
-    #[derive(Debug, Parser)]
-    struct Wrapper {
-        #[command(flatten)]
-        serve: ServeArgs,
-    }
-
-    fn try_parse(args: &[&str]) -> Result<ServeArgs, clap::Error> {
-        let mut argv = vec!["serve"];
-        argv.extend_from_slice(args);
-        Wrapper::try_parse_from(argv).map(|w| w.serve)
-    }
-
-    fn parse(args: &[&str]) -> ServeArgs {
-        try_parse(args).unwrap()
-    }
-
-    #[test]
-    fn http_flags_need_http_and_local_flags_conflict() {
-        for extra in [
-            &["--allow-path", "/tmp"][..],
-            &["--status"][..],
-            &["--dynamic-toolsets"][..],
-        ] {
-            let mut argv = vec!["--http"];
-            argv.extend_from_slice(extra);
-            let err = try_parse(&argv).unwrap_err();
-            assert_eq!(
-                err.kind(),
-                clap::error::ErrorKind::ArgumentConflict,
-                "{err}"
-            );
-        }
-        // Флаги HTTP без --http — ошибка, а не молчаливое игнорирование.
-        for flag in [
-            &["--listen", "127.0.0.1:1"][..],
-            &["--allowed-origin", "http://x"][..],
-            &["--allowed-host", "x"][..],
-            &["--access-tokens", "t.toml"][..],
-            &["--key-file", "k.json"][..],
-            &["--max-request-bytes", "1"][..],
-        ] {
-            let err = try_parse(flag).unwrap_err();
-            assert_eq!(
-                err.kind(),
-                clap::error::ErrorKind::MissingRequiredArgument,
-                "{err}"
-            );
-        }
-        assert!(try_parse(&["--http", "--key-id", "x"]).is_err());
-        assert!(try_parse(&["--http", "--listen", "localhost:80"]).is_err());
-        // Профиль в HTTP-режиме — источник ключа сервера.
-        assert_eq!(parse(&["--http", "--profile", "ci"]).profile(), "ci");
-    }
+    use crate::cli::tools::tests::SAMPLE;
 
     fn settings(write: bool, destructive: bool, toolsets: &[&str]) -> ProfileSettings {
         ProfileSettings {
+            packages: vec!["com.example.app".into()],
             allow_write: write,
             allow_destructive: destructive,
             toolsets: toolsets.iter().map(|s| s.to_string()).collect(),
             ..ProfileSettings::default()
         }
-    }
-
-    fn options(args: &[&str], saved: &ProfileSettings) -> ServerOptions {
-        try_options(args, saved).unwrap()
-    }
-
-    fn try_options(args: &[&str], saved: &ProfileSettings) -> anyhow::Result<ServerOptions> {
-        let args = parse(args);
-        let resolved = resolve_access(&args, saved, None)?;
-        effective_options(&args, saved, &resolved.access)
     }
 
     /// Профиль во временном каталоге и ключ в памяти: системный keychain не трогаем.
@@ -729,7 +445,7 @@ mod tests {
         key: bool,
     ) -> (tempfile::TempDir, ProfileRepo, MemoryStore) {
         let dir = tempfile::tempdir().unwrap();
-        let repo = ProfileRepo::in_dir(dir.path());
+        let repo = ProfileRepo::in_dir(dir.path().join("config"));
         let store = MemoryStore::new();
         if let Some(saved) = saved {
             repo.upsert("ci", saved).unwrap();
@@ -740,258 +456,352 @@ mod tests {
         (dir, repo, store)
     }
 
-    fn status_text(args: &[&str], repo: &ProfileRepo, store: &MemoryStore) -> String {
-        let mut ui = ScriptedUi::default();
-        status(store, repo, None, &parse(args), &mut ui).unwrap();
-        ui.text()
+    fn load(repo: &ProfileRepo, approvals: Option<&dyn ApprovalStore>) -> ServeSettings {
+        ServeSettings::load(Some("ci"), repo, approvals).unwrap()
+    }
+
+    /// Сервер из настроек профиля `ci`, как при запуске `serve`.
+    fn try_setup(repo: &ProfileRepo, store: &MemoryStore) -> anyhow::Result<Setup> {
+        Setup::load(&load(repo, None), store, repo)
+    }
+
+    fn setup_error(repo: &ProfileRepo, store: &MemoryStore) -> String {
+        format!("{:#}", try_setup(repo, store).err().unwrap())
     }
 
     #[test]
     fn defaults() {
-        let args = parse(&[]);
-        assert_eq!(args.profile(), "default");
-        assert_eq!(args.timeout, 60);
-        assert_eq!(args.max_response_bytes, 256 * 1024);
-        assert!(!args.status);
-        let opts = options(&[], &ProfileSettings::default());
-        assert_eq!(opts.max_access, AccessLevel::Read);
-        assert_eq!(opts.toolsets, None);
-        assert_eq!(opts.profile.as_deref(), Some("default"));
-        assert!(opts.local_machine);
-    }
+        let (_dir, repo, store) = fixture(None, true);
+        // Ключ без записи в файле профилей: настройки по умолчанию.
+        let setup = try_setup(&repo, &store).unwrap();
+        assert_eq!(setup.key.key_id().as_str(), testing::TEST_KEY_ID);
+        assert_eq!(setup.options.profile.as_deref(), Some("ci"));
+        assert_eq!(setup.options.max_access, AccessLevel::Read);
+        assert_eq!(setup.options.toolsets, None);
+        assert!(!setup.options.dynamic_toolsets);
+        assert!(setup.options.local_machine);
+        assert_eq!(setup.config.timeout, Duration::from_secs(60));
+        assert_eq!(setup.config.max_response_bytes, 256 * 1024);
 
-    #[test]
-    fn flags_narrow_access_and_win_for_toolsets() {
-        let saved = settings(true, true, &["reviews"]);
-        let opts = options(&[], &saved);
-        assert_eq!(opts.max_access, AccessLevel::Destructive);
-        assert_eq!(opts.toolsets, Some(vec!["reviews".to_owned()]));
-
-        let opts = options(&["--allow-write", "--toolsets", "catalog,access"], &saved);
-        assert_eq!(opts.max_access, AccessLevel::Write);
-        assert_eq!(
-            opts.toolsets,
-            Some(vec!["catalog".to_owned(), "access".to_owned()])
-        );
-
-        // Флаги не расширяют права профиля.
-        let err = try_options(&["--allow-destructive"], &settings(false, false, &[])).unwrap_err();
-        let text = err.to_string();
-        assert!(text.contains("profile allows only `read`"), "{text}");
-        assert!(
-            text.contains("`rustore-mcp ui` (profile `default`)"),
-            "{text}"
-        );
-        assert!(try_options(&["--allow-destructive"], &settings(true, false, &[])).is_err());
-        // Старая регистрация с флагами в пределах профиля запускается.
-        let opts = options(&["--allow-write", "--allow-destructive"], &saved);
-        assert_eq!(opts.max_access, AccessLevel::Destructive);
-
-        let all = options(&["--toolsets", "all"], &saved);
-        assert_eq!(
-            all.toolsets.unwrap().len(),
-            rustore_api::spec::toolsets().len()
-        );
+        let settings = ServeSettings::load(None, &repo, None).unwrap();
+        assert_eq!(settings.name, DEFAULT_PROFILE);
+        assert!(ServeSettings::load(Some("a b"), &repo, None).is_err());
     }
 
     #[test]
     fn profile_access_combinations() {
+        let (_dir, repo, store) = fixture(None, true);
         for (write, destructive, level) in [
             (false, false, AccessLevel::Read),
             (true, false, AccessLevel::Write),
-            // Профиль, написанный вручную, без allow_write: удаление подразумевает запись.
-            (false, true, AccessLevel::Destructive),
             (true, true, AccessLevel::Destructive),
         ] {
-            let opts = options(&[], &settings(write, destructive, &[]));
+            repo.upsert("ci", settings(write, destructive, &[]))
+                .unwrap();
+            let options = try_setup(&repo, &store).unwrap().options;
             assert_eq!(
-                opts.max_access, level,
+                options.max_access, level,
                 "write={write} destructive={destructive}"
             );
+        }
+        // Профиль, написанный вручную, без allow_write: удаление подразумевает запись.
+        std::fs::write(repo.path(), "[profiles.ci]\nallow_destructive = true\n").unwrap();
+        let options = try_setup(&repo, &store).unwrap().options;
+        assert_eq!(options.max_access, AccessLevel::Destructive);
+    }
+
+    #[test]
+    fn settings_come_from_the_profile() {
+        let (_dir, repo, store) = fixture(Some(settings(true, true, &["reviews"])), true);
+        let options = try_setup(&repo, &store).unwrap().options;
+        assert_eq!(options.max_access, AccessLevel::Destructive);
+        assert_eq!(options.toolsets, Some(vec!["reviews".to_owned()]));
+        assert_eq!(options.packages, ["com.example.app"]);
+
+        repo.upsert("ci", settings(true, false, &["catalog", " access"]))
+            .unwrap();
+        let options = try_setup(&repo, &store).unwrap().options;
+        assert_eq!(options.max_access, AccessLevel::Write);
+        assert_eq!(
+            options.toolsets,
+            Some(vec!["catalog".to_owned(), "access".to_owned()])
+        );
+
+        repo.upsert("ci", settings(false, false, &["all"])).unwrap();
+        let options = try_setup(&repo, &store).unwrap().options;
+        assert_eq!(
+            options.toolsets.unwrap().len(),
+            rustore_api::spec::toolsets().len()
+        );
+
+        repo.upsert(
+            "ci",
+            ProfileSettings {
+                timeout: Some(600),
+                max_response_bytes: Some(1024),
+                dynamic_toolsets: true,
+                ..settings(false, false, &["listing"])
+            },
+        )
+        .unwrap();
+        let setup = try_setup(&repo, &store).unwrap();
+        assert_eq!(setup.config.timeout, Duration::from_secs(600));
+        assert_eq!(setup.config.max_response_bytes, 1024);
+        assert!(setup.options.dynamic_toolsets);
+        assert_eq!(setup.options.toolsets, Some(vec!["listing".to_owned()]));
+    }
+
+    #[test]
+    fn wrong_settings_stop_the_start_and_the_preview() {
+        let (dir, repo, store) = fixture(None, true);
+        let broken = dir.path().join("broken.toml");
+        std::fs::write(&broken, "[[tools]]\nname = \"x\"\n").unwrap();
+        let base = || settings(false, false, &[]);
+        for (saved, expected) in [
+            (
+                settings(false, false, &["repos"]),
+                "unknown toolset `repos`",
+            ),
+            (
+                ProfileSettings {
+                    timeout: Some(0),
+                    ..base()
+                },
+                "timeout",
+            ),
+            (
+                ProfileSettings {
+                    max_response_bytes: Some(0),
+                    ..base()
+                },
+                "max_response_bytes",
+            ),
+            (
+                ProfileSettings {
+                    tools_file: vec![broken.clone()],
+                    ..base()
+                },
+                "broken.toml",
+            ),
+            (
+                ProfileSettings {
+                    tools_file: vec!["relative.toml".into()],
+                    ..base()
+                },
+                "relative.toml",
+            ),
+        ] {
+            repo.upsert("ci", saved).unwrap();
+            for err in [
+                setup_error(&repo, &store),
+                // Настройки проверяются до чтения ключа.
+                setup_error(&repo, &MemoryStore::new()),
+                format!("{:#}", load(&repo, None).preview(&repo).err().unwrap()),
+            ] {
+                assert!(err.contains(expected), "{err}");
+                assert!(err.contains("settings of profile `ci`"), "{err}");
+                assert!(err.contains("rustore-mcp ui"), "{err}");
+            }
+        }
+
+        repo.upsert(
+            "ci",
+            ProfileSettings {
+                log_level: Some("no such=filter=".into()),
+                ..base()
+            },
+        )
+        .unwrap();
+        let settings = load(&repo, None);
+        for err in [
+            settings.init_logging().unwrap_err(),
+            settings.preview(&repo).err().unwrap(),
+        ] {
+            assert!(format!("{err:#}").contains("`log_level`"), "{err:#}");
         }
     }
 
     #[test]
-    fn invalid_toolsets_are_reported() {
-        let err = try_options(&["--toolsets", "repos"], &ProfileSettings::default()).unwrap_err();
-        assert!(err.to_string().contains("unknown toolset `repos`"), "{err}");
-        let err = try_options(&[], &settings(false, false, &["repos"])).unwrap_err();
-        assert!(err.to_string().contains("profile settings"), "{err}");
-    }
-
-    #[test]
-    fn allow_path_comes_from_profile_and_flags_narrow_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let inner = root.join("inner");
-        std::fs::create_dir(&inner).unwrap();
-        let saved = ProfileSettings {
-            allow_path: vec![root.clone()],
-            ..settings(false, false, &[])
-        };
-        let resolved = resolve_access(&parse(&[]), &saved, None).unwrap();
-        assert_eq!(resolved.access.allow_path, vec![root.clone()]);
-        let args = parse(&["--allow-path", inner.to_str().unwrap()]);
-        let resolved = resolve_access(&args, &saved, None).unwrap();
-        assert_eq!(resolved.access.allow_path, vec![inner]);
-        let other = tempfile::tempdir().unwrap();
-        let args = parse(&["--allow-path", other.path().to_str().unwrap()]);
-        let err = resolve_access(&args, &saved, None).unwrap_err();
-        assert!(
-            err.to_string().contains("not inside a directory allowed"),
-            "{err}"
-        );
+    fn log_level_of_the_settings_wins() {
+        assert_eq!(log_filter(Some("debug")).unwrap().to_string(), "debug");
+        assert!(log_filter(None).is_ok());
     }
 
     #[test]
     fn unapproved_access_runs_read_only_with_a_warning() {
-        use mcp_kit::approval::testing::MemoryStore as MemoryApprovals;
-
-        let (_dir, repo, store) = fixture(Some(settings(true, true, &[])), true);
-        let approvals = MemoryApprovals::default();
-        let load = |args: &[&str]| {
-            Setup::load(
-                &parse(args),
-                &store,
-                &repo,
-                Some(&approvals as &dyn ApprovalStore),
-            )
-            .unwrap()
-        };
-        let setup = load(&["--profile", "ci"]);
-        assert_eq!(setup.options.max_access, AccessLevel::Read);
-        let warning = setup.warning.unwrap();
+        let (dir, repo, store) = fixture(None, true);
+        let extra = dir.path().join("extra");
+        std::fs::create_dir(&extra).unwrap();
+        let extra = extra.canonicalize().unwrap();
+        repo.upsert(
+            "ci",
+            ProfileSettings {
+                allow_path: vec![extra.clone()],
+                ..settings(true, true, &[])
+            },
+        )
+        .unwrap();
+        let approvals = Approvals::default();
+        let loaded = load(&repo, Some(&approvals));
+        let warning = loaded.warning.as_deref().unwrap();
         assert!(warning.contains("not approved on this Mac"), "{warning}");
         assert!(warning.contains("rustore-mcp ui"), "{warning}");
-        // Старая регистрация с флагами в пределах профиля запускается, но на чтение.
-        let setup = load(&["--profile", "ci", "--allow-destructive"]);
+        assert_eq!(loaded.approval, ApprovalState::Missing);
+        assert_eq!(approval_text(&loaded.approval), "not approved on this Mac");
+        let setup = Setup::load(&loaded, &store, &repo).unwrap();
         assert_eq!(setup.options.max_access, AccessLevel::Read);
+        assert!(!setup.files.roots().contains(&extra));
+        // `call` и `ui` получают те же права.
+        let console = load(&repo, Some(&approvals)).for_console().unwrap();
+        assert_eq!(console.config.access, ProfileAccess::read_only());
+
+        approvals
+            .save("ci", &ProfileAccess::new(Level::Write, vec![]))
+            .unwrap();
+        let loaded = load(&repo, Some(&approvals));
+        let state = approval_text(&loaded.approval);
+        assert!(state.contains("only `write` is approved"), "{state}");
+        assert!(loaded.warning.is_some());
+        let setup = Setup::load(&loaded, &store, &repo).unwrap();
+        assert_eq!(setup.options.max_access, AccessLevel::Write);
+        assert!(!setup.files.roots().contains(&extra));
 
         approvals
             .save(
                 "ci",
-                &ProfileAccess::new(mcp_kit::AccessLevel::Write, vec![]),
+                &ProfileAccess::new(Level::Destructive, vec![extra.clone()]),
             )
             .unwrap();
-        let setup = load(&["--profile", "ci"]);
-        assert_eq!(setup.options.max_access, AccessLevel::Write);
-        assert!(setup.warning.unwrap().contains("only `write` is approved"));
-
-        let mut ui = ScriptedUi::default();
-        status(
-            &store,
-            &repo,
-            Some(&approvals),
-            &parse(&["--profile", "ci"]),
-            &mut ui,
-        )
-        .unwrap();
-        let text = ui.text();
-        assert!(text.contains("Access:    write"), "{text}");
-        assert!(
-            text.contains("Approval:  only `write` is approved on this Mac"),
-            "{text}"
-        );
-        assert!(text.contains("Warning:   profile `ci`"), "{text}");
+        let loaded = load(&repo, Some(&approvals));
+        assert_eq!(loaded.warning, None);
+        let setup = Setup::load(&loaded, &store, &repo).unwrap();
+        assert_eq!(setup.options.max_access, AccessLevel::Destructive);
+        assert!(setup.files.roots().contains(&extra));
     }
 
     #[test]
-    fn status_shows_access_narrowed_by_flags() {
-        let (_dir, repo, store) = fixture(Some(settings(true, true, &[])), true);
-        let text = status_text(&["--profile", "ci", "--allow-destructive"], &repo, &store);
-        assert!(text.contains("Profile:   ci"), "{text}");
-        assert!(
-            text.contains("Key:       test***0001 (RSA 2048 bits)"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "Access:    destructive (read, write and delete tools; from command-line flags)"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("Toolsets:  apps,releases,reviews (default)"),
-            "{text}"
-        );
-        assert!(!text.contains(testing::TEST_KEY_ID), "{text}");
-        assert!(!text.contains("cannot start"), "{text}");
-        assert!(
-            text.contains("Approval:  not used on this platform"),
-            "{text}"
-        );
-        let destructive = ToolRegistry::new(&ServerOptions {
-            max_access: AccessLevel::Destructive,
-            ..ServerOptions::default()
-        })
-        .unwrap();
-        assert!(
-            text.contains(&format!("Tools:     {}", destructive.len())),
-            "{text}"
-        );
+    fn console_gets_all_toolsets_of_a_profile_with_toolsets_on_demand() {
+        let load_console = |dynamic, toolsets: &[&str]| {
+            let (_dir, repo, _store) = fixture(
+                Some(ProfileSettings {
+                    dynamic_toolsets: dynamic,
+                    ..settings(false, false, toolsets)
+                }),
+                false,
+            );
+            load(&repo, None)
+                .for_console()
+                .map(|settings| settings.config)
+        };
+        let config = load_console(true, &["apps"]).unwrap();
+        assert!(!config.dynamic_toolsets);
+        assert_eq!(config.toolsets, ["all"]);
+        let config = load_console(false, &["apps"]).unwrap();
+        assert_eq!(config.toolsets, ["apps"]);
+        // Неизвестный набор — ошибка, даже если включены все.
+        let err = load_console(true, &["nope"]).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown toolset `nope`"));
     }
 
     #[test]
-    fn status_reads_profile_settings() {
-        // Профиль только с allow_destructive (записан вручную) — тоже удаление и запись.
-        let (dir, _, store) = fixture(None, false);
-        std::fs::write(
-            dir.path().join("profiles.toml"),
-            "[profiles.ci]\nallow_destructive = true\ntoolsets = [\"catalog\"]\n",
-        )
-        .unwrap();
-        let repo = ProfileRepo::in_dir(dir.path());
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(
-            text.contains(
-                "Access:    destructive (read, write and delete tools; from the profile)"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("Toolsets:  catalog (from the profile)"),
-            "{text}"
-        );
-        assert!(text.contains("Key:       not found"), "{text}");
-        assert!(text.contains("cannot start"), "{text}");
+    fn directories_of_the_profile_are_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let extra = dir.path().join("builds");
+        std::fs::create_dir(&extra).unwrap();
+        let saved = |path: PathBuf| ProfileSettings {
+            allow_path: vec![path],
+            ..settings(false, false, &[])
+        };
+        let (_profiles, repo, store) = fixture(Some(saved(extra.clone())), true);
+        let setup = try_setup(&repo, &store).unwrap();
+        assert!(setup.files.roots().contains(&extra.canonicalize().unwrap()));
 
-        let text = status_text(
-            &["--profile", "ci", "--allow-write", "--toolsets", "all"],
-            &repo,
-            &store,
-        );
-        // Флаг сужает права профиля: удаление → запись.
-        assert!(
-            text.contains(
-                "Access:    write (read and write tools, no delete; from command-line flags)"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("Toolsets:  all (from command-line flags)"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn setup_requires_key() {
-        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), false);
-        let err = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None)
+        // Несуществующий каталог — ошибка запуска, а не молча пустой список.
+        repo.upsert("ci", saved(dir.path().join("missing")))
+            .unwrap();
+        let err = ServeSettings::load(Some("ci"), &repo, None)
+            .and_then(|settings| Setup::load(&settings, &store, &repo))
             .err()
             .unwrap();
-        assert!(
-            format!("{err:#}").contains("auth login --profile ci"),
-            "{err:#}"
+        let err = format!("{err:#}");
+        assert!(err.contains("settings of profile `ci`"), "{err}");
+        assert!(err.contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn custom_tools_are_loaded_from_the_profile() {
+        let (dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
+        let count = || try_setup(&repo, &store).unwrap().options.custom_tools.len();
+        assert_eq!(count(), 0);
+        let user = dir.path().join("config").join("tools.toml");
+        std::fs::write(&user, SAMPLE).unwrap();
+        assert_eq!(count(), 2);
+
+        std::fs::remove_file(&user).unwrap();
+        let mine = dir.path().join("mine.toml");
+        std::fs::write(&mine, SAMPLE).unwrap();
+        repo.upsert(
+            "ci",
+            ProfileSettings {
+                tools_file: vec![mine],
+                ..settings(false, false, &[])
+            },
+        )
+        .unwrap();
+        assert_eq!(count(), 2);
+    }
+
+    #[tokio::test]
+    async fn http_config_cannot_be_used_with_a_profile() {
+        let start = |profile: Option<&str>| {
+            run(ServeArgs {
+                profile: profile.map(str::to_owned),
+                http_config: Some("/no/http.toml".into()),
+            })
+        };
+        let err = format!("{:#}", start(Some("ci")).await.unwrap_err());
+        assert!(err.contains("cannot be used with --profile"), "{err}");
+        let err = format!("{:#}", start(None).await.unwrap_err());
+        assert!(err.contains("/no/http.toml"), "{err}");
+    }
+
+    #[test]
+    fn setup_requires_a_key() {
+        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), false);
+        let err = setup_error(&repo, &store);
+        assert!(err.contains("cannot load profile `ci`"), "{err}");
+        assert!(err.contains("auth login --profile ci"), "{err}");
+    }
+
+    /// Учётные данные push профиля попадают в клиент; без них сервер запускается как обычно.
+    #[test]
+    fn push_credentials_are_loaded_from_the_profile() {
+        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
+        assert!(try_setup(&repo, &store).unwrap().config.push.is_none());
+
+        let token = "push-service-token-abcdef0123456789";
+        let push = rustore_api::push::PushCredentials::new("myproject-b5ae1", token).unwrap();
+        store.set_push("ci", &push).unwrap();
+        let setup = try_setup(&repo, &store).unwrap();
+        assert_eq!(
+            setup.config.push.as_ref().map(|p| p.project_id.as_str()),
+            Some("myproject-b5ae1")
         );
+    }
 
-        // Ключ без записи в файле профилей: настройки по умолчанию.
-        let (_dir, repo, store) = fixture(None, true);
-        let setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
-        assert_eq!(setup.options.max_access, AccessLevel::Read);
-        assert_eq!(setup.key.key_id().as_str(), testing::TEST_KEY_ID);
+    /// JWE-токен, который выпускает подменённый `/public/auth/`.
+    const SERVE_TOKEN: &str = "jwe-serve-test-token";
 
-        assert!(Setup::load(&parse(&["--timeout", "0"]), &store, &repo, None).is_err());
-        assert!(Setup::load(&parse(&["--profile", "a b"]), &store, &repo, None).is_err());
+    async fn mount_token(api: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/public/auth/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": "OK",
+                "body": {"jwe": SERVE_TOKEN, "ttl": 900}
+            })))
+            .expect(1)
+            .mount(api)
+            .await;
     }
 
     const TOOLS_TOML: &str = r#"
@@ -1011,103 +821,6 @@ operation = "create_draft_version"
 args = { packageName = "com.example.app" }
 "#;
 
-    #[test]
-    fn dynamic_toolsets_from_flag_or_profile() {
-        assert!(!options(&[], &ProfileSettings::default()).dynamic_toolsets);
-        assert!(options(&["--dynamic-toolsets"], &ProfileSettings::default()).dynamic_toolsets);
-        let saved = ProfileSettings {
-            dynamic_toolsets: true,
-            ..settings(false, false, &["listing"])
-        };
-        let opts = options(&[], &saved);
-        assert!(opts.dynamic_toolsets);
-        assert_eq!(opts.toolsets, Some(vec!["listing".to_owned()]));
-
-        // HTTP без сессий: включённые наборы негде хранить.
-        let err = try_parse(&["--http", "--dynamic-toolsets"]).unwrap_err();
-        assert_eq!(
-            err.kind(),
-            clap::error::ErrorKind::ArgumentConflict,
-            "{err}"
-        );
-
-        let (_dir, repo, store) = fixture(Some(saved), true);
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(text.contains("Dynamic:   on (from the profile)"), "{text}");
-        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(text.contains("Dynamic:   off"), "{text}");
-        let text = status_text(&["--profile", "ci", "--dynamic-toolsets"], &repo, &store);
-        assert!(
-            text.contains("Dynamic:   on (from command-line flags)"),
-            "{text}"
-        );
-        assert!(text.contains("Toolsets:  none"), "{text}");
-    }
-
-    #[test]
-    fn status_counts_custom_tools() {
-        let (dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(
-            text.contains("Custom:    0 defined, 0 registered (user file: "),
-            "{text}"
-        );
-        assert!(text.contains("tools.toml, not found)"), "{text}");
-
-        std::fs::write(dir.path().join("tools.toml"), TOOLS_TOML).unwrap();
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        // Инструмент записи определён, но без права записи в профиле не зарегистрирован.
-        assert!(
-            text.contains("Custom:    2 defined, 1 registered"),
-            "{text}"
-        );
-        repo.upsert("ci", settings(true, false, &[])).unwrap();
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(
-            text.contains("Custom:    2 defined, 2 registered"),
-            "{text}"
-        );
-    }
-
-    /// Учётные данные push профиля попадают в клиент и в `--status` (без токена); без них
-    /// сервер запускается как обычно.
-    #[test]
-    fn push_credentials_are_loaded_from_the_profile() {
-        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        let setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
-        assert!(setup.config.push.is_none());
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(text.contains("Push:      not configured"), "{text}");
-
-        let token = "push-service-token-abcdef0123456789";
-        let push = rustore_api::push::PushCredentials::new("myproject-b5ae1", token).unwrap();
-        store.set_push("ci", &push).unwrap();
-        let setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
-        assert_eq!(
-            setup.config.push.as_ref().map(|p| p.project_id.as_str()),
-            Some("myproject-b5ae1")
-        );
-        let text = status_text(&["--profile", "ci", "--toolsets", "push"], &repo, &store);
-        assert!(text.contains("Push:      configured"), "{text}");
-        assert!(!text.contains(token), "{text}");
-    }
-
-    /// JWE-токен, который выпускает подменённый `/public/auth/`.
-    const SERVE_TOKEN: &str = "jwe-serve-test-token";
-
-    async fn mount_token(api: &MockServer) {
-        Mock::given(method("POST"))
-            .and(path("/public/auth/"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "code": "OK",
-                "body": {"jwe": SERVE_TOKEN, "ttl": 900}
-            })))
-            .expect(1)
-            .mount(api)
-            .await;
-    }
-
     /// Свой инструмент из `tools.toml` рядом с профилями появляется у агента и вызывает
     /// операцию со своим фильтром.
     #[tokio::test]
@@ -1125,8 +838,8 @@ args = { packageName = "com.example.app" }
             .await;
 
         let (dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        std::fs::write(dir.path().join("tools.toml"), TOOLS_TOML).unwrap();
-        let mut setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
+        std::fs::write(dir.path().join("config/tools.toml"), TOOLS_TOML).unwrap();
+        let mut setup = try_setup(&repo, &store).unwrap();
         setup.config.base_url = api.uri().parse().unwrap();
         // В тестах текущий бинарник — тестовый, подкоманды `jq-worker` у него нет.
         setup.options.jq = rustore_mcp_core::JqRunner::in_process();
@@ -1172,7 +885,7 @@ args = { packageName = "com.example.app" }
             .await;
 
         let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        let mut setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
+        let mut setup = try_setup(&repo, &store).unwrap();
         setup.config.base_url = api.uri().parse().unwrap();
         let server = setup.server().unwrap();
 

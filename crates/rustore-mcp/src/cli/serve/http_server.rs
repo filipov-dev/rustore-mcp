@@ -1,12 +1,24 @@
-//! `serve --http`: MCP-сервер через Streamable HTTP (`POST /mcp`) с ключом на стороне сервера.
+//! `serve --http-config`: MCP-сервер через Streamable HTTP (`POST /mcp`) с ключом на стороне
+//! сервера.
+//!
+//! Все настройки — в одном файле TOML: общие поля разбирает [`HttpConfig`], остальные —
+//! [`HttpService`]. Настройки stdio из профиля (права, наборы, пределы, файлы инструментов,
+//! логи) и `tools.toml` пользователя в HTTP-режиме не действуют.
 //!
 //! В отличие от stdio, сервер работает не на машине агента и обслуживает нескольких
-//! клиентов. Ключ RuStore API остаётся на сервере (системное хранилище по профилю или файл
-//! секрета `--key-file`, [`super::key_file`]) и по сети не ходит: клиенты присылают только
-//! свой токен доступа к MCP в `Authorization: Bearer <токен>` ([`super::access_tokens`]). У
-//! каждого токена свой уровень доступа и наборы инструментов: для каждого сочетания при
-//! запуске собирается свой [`RuStoreServer`], общий у них только источник токенов RuStore
-//! (один JWE-токен по ключу сервера, обновляется по сроку).
+//! клиентов. Ключ RuStore API и учётные данные push остаются на сервере (системное хранилище
+//! по профилю или файлы секретов `key_file` и `push_file`, [`super::key_file`]) и по сети к
+//! клиентам не ходят: клиенты присылают только свой токен доступа к MCP в
+//! `Authorization: Bearer <токен>` ([`AccessTokens`]). У каждого токена свой уровень доступа и
+//! наборы инструментов: для каждого сочетания при запуске собирается свой [`RuStoreServer`],
+//! общий у них только источник токенов RuStore (один JWE-токен по ключу сервера, обновляется
+//! по сроку).
+//!
+//! Файл настроек может изменить и агент. Поэтому, если из профиля берётся хоть что-то из
+//! учётных данных (ключ или push), права из файла ограничены правами профиля, на macOS —
+//! одобренными ([`HttpConfig::limit_to_profile`]): это первый шаг, до чтения учётных данных и
+//! до построения чего-либо по файлу. Если все учётные данные — из файлов секретов, права
+//! задаёт только файл настроек. Имена пакетов профиля — не учётные данные.
 //!
 //! Обработчик `/mcp` проверяет запрос до MCP в таком порядке: `Host` и `Origin` (403, защита
 //! от DNS rebinding), токен доступа (401 с `WWW-Authenticate`). Затем убирает `Authorization`
@@ -19,10 +31,10 @@
 //! Локальных файлов у HTTP-сервера нет: файловые инструменты не регистрируются.
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
-use anyhow::{Context as _, anyhow};
+use anyhow::{Context as _, anyhow, bail};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -30,20 +42,24 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTI
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
+use mcp_kit::approval::{self, ApprovalStore};
+use mcp_kit::http::{AccessTokens, HttpClient, HttpConfig, HttpSpec, MAX_TOKEN_LEN, MIN_TOKEN_LEN};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use rustore_api::auth::KeyStore;
+use rustore_api::auth::{KeyStore, KeyringStore};
 use rustore_api::executor::{ApiClient, ClientConfig};
+use rustore_api::push::PushConfig;
 use rustore_api::{AccessLevel, KeyTokens};
-use rustore_mcp_core::{
-    FilePolicy, RuStoreServer, ServerOptions, access_from_flags, access_name, normalize_toolsets,
-};
+use rustore_mcp_core::{FilePolicy, RuStoreServer, ServerOptions, access_name};
+use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use super::access_tokens::{AccessTokens, MAX_TOKEN_LEN, MIN_TOKEN_LEN};
-use super::{ServeArgs, key_file};
-use crate::cli::{jq_worker, tools};
-use crate::profiles::{ProfileRepo, load_profile_with};
+use super::{
+    api_level, client_config, init_logging, key_file, load_push, server_options, toolsets,
+};
+use crate::cli::key::load_key;
+use crate::clients::EXE_STEM;
+use crate::profiles::{DEFAULT_PROFILE, ProfileRepo, ProfileSettings, validate_profile_name};
 
 /// Адрес по умолчанию: только локальные подключения.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8766";
@@ -56,6 +72,31 @@ pub const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1"];
 /// Лимит тела запроса MCP по умолчанию: 1 MiB. Аргументы инструментов — JSON без файлов.
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const CHALLENGE: &str = "Bearer realm=\"rustore-mcp\"";
+
+/// Что есть в HTTP-режиме этого сервера: токены доступа без своих полей, без файлов.
+const HTTP_SPEC: HttpSpec = HttpSpec {
+    tokens: true,
+    token_options: &[],
+    files: false,
+};
+
+/// Поля файла настроек, кроме общих: откуда сервер берёт учётные данные.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpService {
+    /// Профиль (по умолчанию `default`). Вместе с `key_file` — только его имена пакетов,
+    /// если он есть.
+    profile: Option<String>,
+    /// Ключ RuStore API из файла секрета вместо ключа профиля.
+    key_file: Option<PathBuf>,
+    /// keyId, если в `key_file` только приватный ключ.
+    key_id: Option<String>,
+    /// Проект push и сервисный токен из файла секрета вместо учётных данных push профиля.
+    push_file: Option<PathBuf>,
+}
+
+/// Файл настроек HTTP-режима.
+pub type HttpFile = HttpConfig<HttpService>;
 
 /// Настройки HTTP-транспорта.
 #[derive(Debug, Clone)]
@@ -73,88 +114,93 @@ pub struct HttpSetup {
     pub listen: SocketAddr,
     pub http: HttpOptions,
     pub tokens: AccessTokens,
+    /// Настройки серверов токенов, в порядке токенов.
+    variants: Vec<Variant>,
     /// Шаблон серверов токенов: уровень доступа сервера и наборы по умолчанию.
     pub options: ServerOptions,
     /// Клиент API с источником токенов RuStore по ключу сервера.
     pub config: ClientConfig,
+    /// Предупреждение для stderr: права файла урезаны до одобренных прав профиля.
+    pub warning: Option<String>,
 }
 
 impl HttpSetup {
-    /// Собирает настройки из флагов. `repo` — каталог профилей: без него (`--key-file` в
-    /// контейнере без каталога конфигурации) настройки профиля пустые.
+    /// Собирает настройки из файла. `repo` — каталог профилей; с `key_file` его может не
+    /// быть (контейнер). `approvals` — одобренные права (`None` на платформах без
+    /// одобрения).
     pub fn load(
-        args: &ServeArgs,
+        mut file: HttpFile,
         store: &dyn KeyStore,
         repo: Option<&ProfileRepo>,
+        approvals: Option<&dyn ApprovalStore>,
     ) -> anyhow::Result<Self> {
-        args.validate()?;
-        let tokens_path = args.access_tokens.as_deref().ok_or_else(|| {
-            anyhow!(
-                "--http needs --access-tokens <file>: a TOML file with the SHA-256 of every \
-                 access token of MCP clients (see `rustore-mcp serve --help`)"
-            )
-        })?;
-        let max_access = access_from_flags(args.allow_write, args.allow_destructive);
-        let tokens = AccessTokens::load(tokens_path, max_access)?;
-        let toolsets = normalize_toolsets(&args.toolsets).map_err(|err| anyhow!(err))?;
-
-        let profile = args.profile();
+        let HttpService {
+            profile,
+            key_file,
+            key_id,
+            push_file,
+        } = std::mem::take(&mut file.service);
+        let profile = profile.unwrap_or_else(|| DEFAULT_PROFILE.to_owned());
+        validate_profile_name(&profile)?;
+        if key_id.is_some() && key_file.is_none() {
+            bail!("`key_id` is used only with `key_file`");
+        }
         let settings = match repo {
-            Some(repo) => repo.get(profile)?.unwrap_or_default(),
-            None => Default::default(),
+            Some(repo) => repo.settings(&profile)?,
+            None => ProfileSettings::default(),
         };
-        // Ключ сервера: файл секрета (контейнер) или профиль из системного хранилища хоста.
-        let key = match args.key_file.as_deref() {
-            Some(path) => key_file::load(path, args.key_id.as_deref())?,
-            None => {
-                let repo = repo.ok_or_else(|| {
-                    anyhow!(
-                        "cannot read the profiles: pass the RuStore API key with \
-                         --key-file <path>"
-                    )
-                })?;
-                load_profile_with(repo, store, profile)
-                    .with_context(|| format!("cannot load profile `{profile}`"))?
-                    .key
+        // Ключ и push — из файлов секретов или из профиля. С `key_file` (контейнер)
+        // системного хранилища может не быть, поэтому push тогда — только из `push_file`.
+        let profile_key = key_file.is_none();
+        let profile_push = profile_key && push_file.is_none();
+        let mut warning = None;
+        if profile_key || profile_push {
+            if repo.is_none() {
+                bail!(
+                    "cannot read the profiles: set `key_file` in the file to the RuStore API key"
+                );
             }
-        };
-        // Ключ уходит в источник токенов; токен выпускается при первом запросе.
-        let key_tokens = KeyTokens::new(key)
-            .map_err(|err| anyhow!("cannot use the RuStore API key of the server: {err}"))?;
-        let mut config = ClientConfig::new(Some(Arc::new(key_tokens)))
-            .map_err(|err| anyhow!("cannot configure the RuStore API client: {err}"))?;
-        config.timeout = Duration::from_secs(args.timeout);
-        config.max_response_bytes = args.max_response_bytes;
-        // Push: файл секрета или профиль хоста. С `--key-file` (контейнер) системного
-        // хранилища может не быть, поэтому тогда — только `--push-file`.
-        config.push = match (args.push_file.as_deref(), args.key_file.is_some()) {
-            (Some(path), _) => Some(
-                rustore_api::push::PushConfig::new(&key_file::load_push(path)?).map_err(|err| {
-                    anyhow!("cannot configure the RuStore Push API client: {err}")
-                })?,
-            ),
-            (None, true) => None,
-            (None, false) => super::load_push(store, profile)?,
-        };
+            // Учётные данные профиля — только с его правами. Ниже этого места права и
+            // токены файла уже ограничены, до него по ним ничего не строится.
+            warning =
+                file.limit_to_profile(approvals, EXE_STEM, &profile, &settings.config().access)?;
+        }
 
         let options = ServerOptions {
-            max_access,
-            toolsets: (!toolsets.is_empty()).then_some(toolsets),
-            // Без сессий включённые наборы негде хранить (флаг с --http отклоняет clap).
-            dynamic_toolsets: false,
             // Сервер не на машине агента: файловых инструментов нет, инструкции — для HTTP.
             local_machine: false,
-            profile: None,
-            packages: settings.packages.clone(),
-            // Только явные файлы: каталог конфигурации пользователя к HTTP-серверу не
-            // относится. Это файлы оператора сервера, а не агента.
-            custom_tools: tools::load(None, &args.tools_file)?,
-            // Фильтры `jq` и здесь выполняются в отдельном процессе: это защита сервера от
-            // зависших фильтров, а не доступ к файлам.
-            jq: jq_worker::current_runner(),
-            composite_tools: rustore_mcp_core::composite::all(),
+            packages: settings.packages,
+            // Каталог конфигурации пользователя к HTTP-серверу не относится: только файлы
+            // инструментов из `tools_file`.
+            ..server_options(&file.config, None)?
         };
-        let listen = match args.listen {
+        let variants = file
+            .tokens
+            .clients()
+            .map(|client| Variant::new(client, &options))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let key = match &key_file {
+            Some(path) => key_file::load(path, key_id.as_deref())?,
+            None => load_key(store, &profile)
+                .with_context(|| format!("cannot load profile `{profile}`"))?,
+        };
+        let mut config = client_config(&file.config)?;
+        config.push = match &push_file {
+            Some(path) => {
+                Some(PushConfig::new(&key_file::load_push(path)?).map_err(|err| {
+                    anyhow!("cannot configure the RuStore Push API client: {err}")
+                })?)
+            }
+            None if profile_push => load_push(store, &profile)?,
+            None => None,
+        };
+        // Ключ уходит в источник токенов; токен выпускается при первом запросе.
+        let key_tokens = KeyTokens::with_base_url(key, &config.base_url)
+            .map_err(|err| anyhow!("cannot use the RuStore API key of the server: {err}"))?;
+        config.tokens = Some(Arc::new(key_tokens));
+
+        let listen = match file.listen {
             Some(listen) => listen,
             None => DEFAULT_LISTEN
                 .parse()
@@ -163,44 +209,45 @@ impl HttpSetup {
         Ok(Self {
             listen,
             http: HttpOptions {
-                allowed_hosts: allowed_hosts(listen, &args.allowed_host),
-                allowed_origins: args.allowed_origin.clone(),
-                max_request_bytes: args.max_request_bytes.unwrap_or(DEFAULT_MAX_REQUEST_BYTES),
+                allowed_hosts: allowed_hosts(listen, &file.allowed_hosts),
+                allowed_origins: file.allowed_origins,
+                max_request_bytes: file.max_request_bytes.unwrap_or(DEFAULT_MAX_REQUEST_BYTES),
             },
-            tokens,
+            tokens: file.tokens,
+            variants,
             options,
             config,
+            warning,
         })
     }
 
     /// Серверы токенов: по одному на сочетание уровня доступа и наборов. Ошибка — например,
-    /// неизвестный набор в `--tools-file`.
+    /// неизвестный инструмент в файле из `tools_file`.
     pub fn clients(self) -> anyhow::Result<Clients> {
         let client = ApiClient::new(self.config)
             .map_err(|err| anyhow!("cannot create the RuStore API client: {err}"))?;
-        let mut built: Vec<(Variant, RuStoreServer)> = Vec::new();
+        let mut built: Vec<(&Variant, RuStoreServer)> = Vec::new();
         let mut servers = Vec::new();
-        for token in self.tokens.clients() {
-            let variant = Variant {
-                access: token.access,
-                toolsets: token
-                    .toolsets
-                    .clone()
-                    .or_else(|| self.options.toolsets.clone()),
+        for (token, variant) in self.tokens.clients().zip(&self.variants) {
+            let known = built.iter().find(|(known, _)| *known == variant);
+            let server = match known {
+                Some((_, server)) => server.clone(),
+                None => {
+                    let options = ServerOptions {
+                        max_access: variant.access,
+                        toolsets: variant.toolsets.clone(),
+                        ..self.options.clone()
+                    };
+                    // Клон клиента делит источник токенов: один JWE-токен на все серверы.
+                    let server =
+                        RuStoreServer::new(client.clone(), options, FilePolicy::disabled())
+                            .map_err(|err| anyhow!(err))
+                            .with_context(|| format!("access token `{}`", token.name))?;
+                    built.push((variant, server.clone()));
+                    server
+                }
             };
-            if let Some((_, server)) = built.iter().find(|(known, _)| known == &variant) {
-                servers.push(server.clone());
-                continue;
-            }
-            let mut options = self.options.clone();
-            options.max_access = variant.access;
-            options.toolsets = variant.toolsets.clone();
-            // Клон клиента делит источник токенов: один JWE-токен на все серверы.
-            let server = RuStoreServer::new(client.clone(), options, FilePolicy::disabled())
-                .map_err(|err| anyhow!(err))
-                .with_context(|| format!("access token `{}`", token.name))?;
-            servers.push(server.clone());
-            built.push((variant, server));
+            servers.push(server);
         }
         Ok(Clients {
             tokens: self.tokens,
@@ -209,11 +256,25 @@ impl HttpSetup {
     }
 }
 
-/// Сочетание настроек, для которого собирается отдельный сервер.
+/// Настройки, для которых собирается отдельный сервер.
 #[derive(Debug, PartialEq, Eq)]
 struct Variant {
     access: AccessLevel,
     toolsets: Option<Vec<String>>,
+}
+
+impl Variant {
+    /// Настройки токена; без своих наборов — наборы сервера. Неизвестный набор — ошибка.
+    fn new(client: &HttpClient, base: &ServerOptions) -> anyhow::Result<Self> {
+        let toolsets = match &client.toolsets {
+            None => base.toolsets.clone(),
+            Some(names) => toolsets(names).with_context(|| format!("token `{}`", client.name))?,
+        };
+        Ok(Self {
+            access: api_level(client.access),
+            toolsets,
+        })
+    }
 }
 
 /// Токены доступа и серверы клиентов (индекс сервера — номер токена).
@@ -222,7 +283,7 @@ pub struct Clients {
     servers: Vec<RuStoreServer>,
 }
 
-/// Разрешённые `Host`: loopback-имена, конкретный адрес из `--listen` и `--allowed-host`.
+/// Разрешённые `Host`: loopback-имена, конкретный адрес из `listen` и `allowed_hosts`.
 pub fn allowed_hosts(listen: SocketAddr, extra: &[String]) -> Vec<String> {
     let mut hosts: Vec<String> = LOOPBACK_HOSTS.iter().map(|h| (*h).to_owned()).collect();
     let ip = listen.ip();
@@ -271,19 +332,21 @@ pub fn router(clients: Clients, options: &HttpOptions, cancel: CancellationToken
         .route(MCP_PATH, any(mcp).with_state(app))
 }
 
-/// Запуск из `serve --http`: настройки, серверы токенов, ожидание SIGINT/SIGTERM.
-pub async fn run_from_args(args: &ServeArgs) -> anyhow::Result<()> {
-    // Каталог профилей нужен для ключа из системного хранилища и настроек профиля; с
-    // `--key-file` в контейнере его может не быть.
-    let repo = match ProfileRepo::open_default() {
-        Ok(repo) => Some(repo),
-        Err(err) if args.key_file.is_some() => {
-            tracing::debug!(error = %err, "каталог профилей недоступен, настройки профиля пустые");
-            None
-        }
-        Err(err) => return Err(err),
-    };
-    let setup = HttpSetup::load(args, &rustore_api::auth::KeyringStore, repo.as_ref())?;
+/// Запуск из `serve --http-config`: настройки, серверы токенов, ожидание SIGINT/SIGTERM.
+pub async fn run_from_file(path: &Path) -> anyhow::Result<()> {
+    let file = HttpFile::load(path, &HTTP_SPEC)?;
+    let start = || format!("cannot start with the HTTP config {}", path.display());
+    init_logging(file.config.limits.log_level.as_deref()).with_context(start)?;
+    // Каталог профилей нужен для учётных данных профиля; в контейнере его может не быть.
+    let repo = ProfileRepo::open_default()
+        .inspect_err(|err| tracing::debug!(error = %err, "каталог профилей недоступен"))
+        .ok();
+    let approvals = approval::platform_store(EXE_STEM);
+    let setup = HttpSetup::load(file, &KeyringStore, repo.as_ref(), approvals.as_deref())
+        .with_context(start)?;
+    if let Some(warning) = &setup.warning {
+        eprintln!("{EXE_STEM}: {warning}");
+    }
     tracing::info!(
         tokens = ?setup.tokens,
         access = access_name(setup.options.max_access),
@@ -292,7 +355,7 @@ pub async fn run_from_args(args: &ServeArgs) -> anyhow::Result<()> {
     );
     let listen = setup.listen;
     let http = setup.http.clone();
-    let clients = setup.clients()?;
+    let clients = setup.clients().with_context(start)?;
     run(clients, listen, http).await
 }
 
@@ -568,14 +631,14 @@ fn reject(rejection: Rejection) -> Response {
         Rejection::HostNotAllowed => (
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Host header is not allowed: start the server with --allowed-host <name> for this \
-             name",
+            "Host header is not allowed: the server operator can add this name to \
+             `allowed_hosts` in the HTTP config file",
         ),
         Rejection::OriginNotAllowed => (
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Origin header is not allowed: start the server with --allowed-origin <origin> for \
-             this browser client",
+            "Origin header is not allowed: the server operator can add it to \
+             `allowed_origins` in the HTTP config file for this browser client",
         ),
         Rejection::TokenMissing => (
             StatusCode::UNAUTHORIZED,

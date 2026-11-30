@@ -1,4 +1,4 @@
-//! `serve --http` настоящим бинарником с логами уровня `trace`: ключ RuStore API из файла
+//! `serve --http-config` настоящим бинарником с логами уровня `trace`: ключ RuStore API из файла
 //! секрета (keyId и приватный ключ) и токены доступа клиентов из заголовков не попадают ни
 //! в stderr, ни в stdout, ни в ответы.
 //!
@@ -57,29 +57,20 @@ async fn key_and_tokens_never_appear_in_logs_or_responses() {
     let key_path = dir.path().join("rustore-key.json");
     std::fs::write(&key_path, key.to_string()).unwrap();
     std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let tokens_path = dir.path().join("tokens.toml");
+    let config_path = dir.path().join("http.toml");
     std::fs::write(
-        &tokens_path,
+        &config_path,
         format!(
-            "[[tokens]]\nname = \"reader\"\nsha256 = \"{}\"\n",
+            "listen = \"127.0.0.1:0\"\nlog_level = \"trace\"\nkey_file = {key_path:?}\n\n\
+             [[tokens]]\nname = \"reader\"\nsha256 = \"{}\"\n",
             sha256_hex(&access_token()),
         ),
     )
     .unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_rustore-mcp"))
-        .args([
-            "serve",
-            "--http",
-            "--listen",
-            "127.0.0.1:0",
-            "--log-level",
-            "trace",
-        ])
-        .arg("--access-tokens")
-        .arg(&tokens_path)
-        .arg("--key-file")
-        .arg(&key_path)
+        .args(["serve", "--http-config"])
+        .arg(&config_path)
         // Профили — во временном каталоге, а не в домашнем.
         .env("RUSTORE_MCP_CONFIG_DIR", dir.path().join("config"))
         .stdin(Stdio::null())

@@ -41,7 +41,7 @@ python3 -I crates/rustore-api/spec/build_openapi.py --check
 
 ## Что внутри
 
-Спецификация OpenAPI 3.1: 49 операций со 59 страниц справочника (список — `info.x-source-pages`). Сервер — `https://public-api-m.rustore.ru`, токен доступа — схема безопасности `PublicToken` (заголовок `Public-Token`); генератор операций этот заголовок не делает аргументом инструмента: его добавляет исполнитель.
+Спецификация OpenAPI 3.1: 52 операции с 60 страниц справочника (список — `info.x-source-pages`). Сервер — `https://public-api-m.rustore.ru`, токен доступа — схема безопасности `PublicToken` (заголовок `Public-Token`); генератор операций этот заголовок не делает аргументом инструмента: его добавляет исполнитель.
 
 Кроме них в спецификации 4 операции Push API RuStore (набор `push`) — отдельного сервиса со своими хостами и учётными данными; они описаны в скрипте вручную, см. [Push API](#push-api).
 
@@ -56,7 +56,7 @@ python3 -I crates/rustore-api/spec/build_openapi.py --check
 - устаревшие методы (пометка «deprecated» в заголовке страницы или в боковой панели): данные платежа по токену и по идентификатору, данные и статус подписки, подтверждение получения подписки, данные подписки V2 и V3. У них есть замены: `get_payment`, `get_subscription`, `get_subscription_v5`, `acknowledge_subscription`;
 - справочные страницы без методов: список категорий и поисковых тегов приложения, обзор и описание процессов.
 
-Наборы инструментов (slug для `--toolsets`, по умолчанию — `apps`, `releases`, `reviews`):
+Наборы инструментов (имена для настроек, по умолчанию — `apps`, `releases`, `reviews`):
 
 | Набор | Раздел справочника | Операций |
 |---|---|---|
@@ -67,7 +67,7 @@ python3 -I crates/rustore-api/spec/build_openapi.py --check
 | `purchases` | Платежи и покупки | 11 |
 | `subscriptions` | Подписки | 8 |
 | `catalog` | Продуктовый каталог | 2 |
-| `access` | Доступы | 3 |
+| `access` | Доступы | 6 |
 | `push` | Push-уведомления | 4 |
 
 Операции:
@@ -121,8 +121,11 @@ python3 -I crates/rustore-api/spec/build_openapi.py --check
 | `list_catalog_products` | `GET /public/applications/{appId}/catalog/products` | read | catalog |
 | `list_catalog_subscriptions` | `GET /public/applications/{appId}/catalog/subscriptions` | read | catalog |
 | `grant_app_access` | `PUT /public/v1/application/{packageName}/developer/{devVkId}/role/{roleName}` | destructive | access |
+| `grant_developer_roles` | `PUT /public/v1/developer/roles` | destructive | access |
 | `list_app_access` | `GET /public/v1/application/{packageName}/developer` | read | access |
+| `list_developer_roles` | `GET /public/v1/developer/roles` | read | access |
 | `revoke_app_access` | `DELETE /public/v1/application/{packageName}/developer/{devVkId}/role/{roleName}` | destructive | access |
+| `revoke_developer_roles` | `DELETE /public/v1/developer/roles` | destructive | access |
 | `send_push_notification` | `POST /messages:send` (хост push) | destructive | push |
 | `send_push_to_topic` | `POST /topics/{topic}/publish` (хост топиков) | destructive | push |
 | `subscribe_to_push_topic` | `POST /topics/{topic}/batch_subscribe` (хост топиков) | write | push |

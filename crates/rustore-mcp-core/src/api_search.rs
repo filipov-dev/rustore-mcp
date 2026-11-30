@@ -1,7 +1,7 @@
 //! Инструмент `api_search`: поиск по всем операциям RuStore API.
 //!
-//! Ищет и по незарегистрированным операциям (выше `max_access` или вне `--toolsets`), чтобы
-//! агент мог узнать, что операция существует и какой флаг её включает, а не изобретал обходные
+//! Ищет и по незарегистрированным операциям (выше `max_access` или вне наборов), чтобы
+//! агент мог узнать, что операция существует и что её включает, а не изобретал обходные
 //! пути. Работает локально по таблице операций, в API не обращается.
 //!
 //! Оценка простая и предсказуемая: запрос делится на слова (всё, что не буква и не цифра, —
@@ -33,7 +33,7 @@ use crate::composite::CompositeTool;
 use crate::dynamic_toolsets::ENABLE_TOOLSET_TOOL;
 use crate::error::ToolError;
 use crate::registry::{
-    ToolRegistry, access_flag, access_hint, access_name, composite_tool, uses_local_files,
+    ToolRegistry, access_hint, access_name, composite_tool, toolset_hint, uses_local_files,
 };
 use crate::toolsets::available_toolsets;
 
@@ -159,7 +159,7 @@ pub fn api_search_tool() -> Tool {
         `note`). Pass `tool_name` to get the full input schema of one operation.\n\n\
         If the tool is registered, call it directly. If only its toolset is disabled, enable it \
         with `enable_toolset` when the server offers that tool, or call the same method and \
-        path with `api_request`, or ask the user to add the toolset. If it needs a higher \
+        path with `api_request`, or ask the user to enable the toolset. If it needs a higher \
         access level, ask the user for that access as the `note` says. Registered tools \
         and `api_request` accept an optional `jq` filter to shrink the response.\n\n\
         Access: read-only (does not call the API).";
@@ -594,12 +594,10 @@ fn describe_composite(tool: &CompositeTool, registry: &ToolRegistry) -> Result<S
     Ok(Value::Object(entry).to_string())
 }
 
-/// `registered`, а для незарегистрированных — флаги (`enable_with`), недостающий уровень
-/// (`needs_access`) и что делать (`note`).
-///
-/// Флаг уровня доступа попадает в `enable_with` только у HTTP-сервера: там уровень задают
-/// флаги оператора. Локальному серверу права даёт профиль, флаги их только сужают, поэтому
-/// для него в `note` — подсказка про права профиля ([`access_hint`]).
+/// `registered`, а для незарегистрированных — недостающий уровень (`needs_access`), что
+/// делать (`note`) и, если набор агент включает сам, вызов для этого (`enable_with`). Права
+/// и статические наборы меняет только пользователь: подсказки — [`access_hint`] и
+/// [`toolset_hint`].
 fn insert_availability(
     entry: &mut Map<String, Value>,
     item: Availability<'_>,
@@ -617,69 +615,47 @@ fn insert_availability(
         );
         return;
     }
-    let mut flags = Vec::new();
     let access_ok = registry.max_access().allows(item.access);
     let local = registry.local_files();
     if !access_ok {
         entry.insert("needs_access".into(), json!(access_name(item.access)));
-        if !local {
-            flags.push(access_flag(item.access).to_owned());
+        let mut note = format!(
+            "Needs `{}` access, which this server does not have: ask the user to {} if the \
+             change is intended.",
+            access_name(item.access),
+            access_hint(item.access, local),
+        );
+        // По запросу набор включает агент, когда есть доступ.
+        if !registry.is_dynamic() && !registry.toolset_enabled(item.toolset) {
+            note.push_str(&format!(
+                " Its toolset is not enabled either: {}.",
+                toolset_hint(local)
+            ));
         }
+        entry.insert("note".into(), json!(note));
+        return;
     }
     let alternative = if item.via_api_request {
         ", or call the same method and path with `api_request`"
     } else {
         ""
     };
-    if registry.is_dynamic() {
-        // Набор агент включает сам; флаг нужен только для уровня доступа.
-        if access_ok {
-            entry.insert(
-                "enable_with".into(),
-                json!(format!(
-                    "{ENABLE_TOOLSET_TOOL} {{\"toolset\": \"{}\"}}",
-                    item.toolset
-                )),
-            );
-            entry.insert(
-                "note".into(),
-                json!(format!(
-                    "Its toolset is not enabled: call `{ENABLE_TOOLSET_TOOL}` with this \
-                     toolset{alternative}."
-                )),
-            );
-            return;
-        }
-    } else if !registry.toolset_enabled(item.toolset) {
-        flags.push(format!("--toolsets {}", item.toolset));
-    }
-    if !flags.is_empty() {
-        entry.insert("enable_with".into(), json!(flags.join(" ")));
-    }
-    let note = if access_ok && item.via_api_request {
-        "Its toolset is not enabled: call the same method and path with `api_request`, or ask \
-         the user to add the toolset to --toolsets."
-            .to_owned()
-    } else if access_ok {
-        "Its toolset is not enabled: ask the user to add the toolset to --toolsets.".to_owned()
-    } else if local {
-        format!(
-            "Needs `{}` access, which this server does not have: ask the user to {} if the \
-             change is intended{}.",
-            access_name(item.access),
-            access_hint(item.access, true),
-            if flags.is_empty() {
-                ""
-            } else {
-                ", and to add the toolset in `enable_with`"
-            }
-        )
+    let how = if registry.is_dynamic() {
+        entry.insert(
+            "enable_with".into(),
+            json!(format!(
+                "{ENABLE_TOOLSET_TOOL} {{\"toolset\": \"{}\"}}",
+                item.toolset
+            )),
+        );
+        format!("call `{ENABLE_TOOLSET_TOOL}` with this toolset")
     } else {
-        "Needs a higher access level than this server allows: ask the user to restart the server \
-         with the flag in `enable_with` if the change is intended."
-            .to_owned()
+        toolset_hint(local).to_owned()
     };
-    entry.insert("note".into(), json!(note));
+    entry.insert(
+        "note".into(),
+        json!(format!("Its toolset is not enabled: {how}{alternative}.")),
+    );
 }
 
 /// Имена обязательных параметров операции.
@@ -928,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn results_show_registration_and_flags() {
+    fn results_show_registration_and_what_enables_tools() {
         let read = registry(AccessLevel::Read, None);
         let result = run(json!({"query": "черновик", "limit": 10}), &read).unwrap();
         let entries = result["results"].as_array().unwrap();
@@ -944,7 +920,7 @@ mod tests {
         assert_eq!(create["access"], "write");
         assert_eq!(create["toolset"], "releases");
         assert_eq!(create["registered"], false);
-        // Локальный сервер: уровень — у профиля, флага уровня нет.
+        // Локальный сервер: уровень — у профиля.
         assert_eq!(create["needs_access"], "write");
         assert!(create.get("enable_with").is_none(), "{create}");
         let note = create["note"].as_str().unwrap();
@@ -980,40 +956,45 @@ mod tests {
         assert!(list.get("enable_with").is_none());
         assert!(list.get("needs_access").is_none());
 
-        // HTTP-сервер: уровень задают флаги оператора.
+        // HTTP-сервер: уровень — в его файле настроек.
         let remote = ToolRegistry::new(&ServerOptions {
             local_machine: false,
             ..ServerOptions::default()
         })
         .unwrap();
         let result = run(json!({"tool_name": "create_draft_version"}), &remote).unwrap();
-        assert_eq!(result["enable_with"], "--allow-write");
+        assert!(result.get("enable_with").is_none(), "{result}");
         assert_eq!(result["needs_access"], "write");
+        let note = result["note"].as_str().unwrap();
+        assert!(note.contains("HTTP config file"), "{note}");
+        assert!(!note.contains("rustore-mcp ui"), "{note}");
 
-        // Набор выключен: флаг набора и подсказка про `api_request`.
+        // Набор выключен: где его включить и подсказка про `api_request`.
         let catalog = registry(AccessLevel::Read, Some(&["catalog"]));
         let result = run(json!({"query": "отзыв"}), &catalog).unwrap();
         let first = &result["results"][0];
         assert_eq!(first["registered"], false);
-        let flags = first["enable_with"].as_str().unwrap();
-        assert!(flags.contains("--toolsets reviews"), "{first}");
+        assert_eq!(first["toolset"], "reviews");
+        let note = first["note"].as_str().unwrap();
+        assert!(note.contains("toolset is not enabled"), "{first}");
+        assert!(note.contains("`rustore-mcp ui`"), "{first}");
         let reads = result["results"]
             .as_array()
             .unwrap()
             .iter()
             .find(|r| r["access"] == "read-only")
             .unwrap();
-        assert_eq!(reads["enable_with"], "--toolsets reviews");
+        assert!(reads.get("enable_with").is_none(), "{reads}");
         assert!(reads["note"].as_str().unwrap().contains("api_request"));
 
-        // Выше уровня и вне набора — уровень профиля и флаг набора.
+        // Выше уровня и вне набора — и уровень профиля, и набор.
         let result = run(json!({"tool_name": "delete_review_answer"}), &catalog).unwrap();
-        assert_eq!(result["enable_with"], "--toolsets reviews");
+        assert!(result.get("enable_with").is_none(), "{result}");
         assert_eq!(result["needs_access"], "destructive");
-        assert!(
-            result["note"].as_str().unwrap().contains("add the toolset"),
-            "{result}"
-        );
+        let note = result["note"].as_str().unwrap();
+        assert!(note.contains("`destructive` access"), "{note}");
+        assert!(note.contains("toolset is not enabled either"), "{note}");
+        assert!(!result.to_string().contains("--toolsets"), "{result}");
     }
 
     #[test]
@@ -1037,10 +1018,11 @@ mod tests {
                 .contains("`enable_toolset`")
         );
 
-        // Выше уровня доступа — только уровень профиля, без `--toolsets`.
+        // Выше уровня доступа — только уровень профиля: набор агент включит сам.
         let result = run(json!({"tool_name": "create_draft_version"}), &dynamic).unwrap();
         assert_eq!(result["needs_access"], "write");
         assert!(result.get("enable_with").is_none(), "{result}");
+        assert!(!result["note"].as_str().unwrap().contains("toolset"));
     }
 
     #[test]
@@ -1199,15 +1181,16 @@ mod tests {
         assert_eq!(first["registered"], true);
         assert_eq!(first["summary"], "Fake composite tool");
 
-        // Набор и уровень выше разрешённого: подсказка с флагами, без `api_request`.
+        // Нет ни набора, ни уровня: подсказка про оба, без `api_request`.
         let result = run(json!({"query": "fake_catalog_sync"}), &registry).unwrap();
         let first = &result["results"][0];
         assert_eq!(first["tool_name"], "fake_catalog_sync", "{result}");
         assert_eq!(first["registered"], false);
         assert_eq!(first["needs_access"], "write");
-        let enable = first["enable_with"].as_str().unwrap();
-        assert!(enable.contains("--toolsets catalog"), "{enable}");
-        assert!(!first["note"].as_str().unwrap().contains("api_request"));
+        assert_eq!(first["toolset"], "catalog");
+        let note = first["note"].as_str().unwrap();
+        assert!(note.contains("toolset is not enabled either"), "{note}");
+        assert!(!note.contains("api_request"), "{note}");
 
         // Фильтр по набору работает и для составных.
         let result = run(json!({"query": "fake", "toolset": "releases"}), &registry).unwrap();

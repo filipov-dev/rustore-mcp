@@ -1,11 +1,10 @@
 //! `rustore-mcp call` — вызов инструментов сервера из консоли.
 //!
-//! Сервер собирается так же, как stdio-сервер `serve` (права профиля, одобрение на macOS,
-//! флаги только сужают), и вызывается MCP-клиентом в этом же процессе ([`mcp_kit::call`]):
-//! проверка аргументов, уровни доступа и вырезание секретов те же, что у агента. По
-//! умолчанию доступны все наборы инструментов, без наборов по запросу.
+//! Сервер собирается так же, как stdio-сервер `serve` (настройки профиля, одобрение на
+//! macOS), и вызывается MCP-клиентом в этом же процессе ([`mcp_kit::call`]): проверка
+//! аргументов, уровни доступа и вырезание секретов те же, что у агента. Если в профиле
+//! включены наборы по запросу, доступны все наборы.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::anyhow;
@@ -14,16 +13,17 @@ use mcp_kit::approval;
 use mcp_kit::call::{self, CallArgs, Session, TerminalIo};
 use rustore_api::auth::KeyringStore;
 
-use crate::cli::serve::{
-    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT_SECS, ServeArgs, Setup, init_logging,
-};
+use crate::cli::serve::{ServeSettings, Setup};
 use crate::clients::EXE_STEM;
-use crate::profiles::{DEFAULT_PROFILE, ProfileRepo};
+use crate::profiles::ProfileRepo;
 
 const CALL_HELP: &str = "\
 Without TOOL, lists the tools the profile can use, with their access level. With TOOL and \
 --schema, prints the input schema of the tool. Otherwise calls the tool and prints its result; \
 the exit code is 1 when the tool returns an error.
+
+Options go before the first argument of the tool: after it, everything is an argument of the \
+tool (`rustore-mcp call --profile work --yes TOOL name=value`).
 
 Arguments: `name=value` takes the type from the tool's schema (numbers, booleans, JSON arrays \
 and objects; a comma-separated list for an array of strings), `name:=JSON` is always JSON, and \
@@ -31,9 +31,10 @@ and objects; a comma-separated list for an array of strings), `name:=JSON` is al
   rustore-mcp call list_apps pageSize=5
   rustore-mcp call api_request method=GET path=/public/v1/application jq='[.content[].packageName]'
 
-Access: the same as `serve` without flags: the access of the profile (approved on this Mac on \
-macOS); --allow-write, --allow-destructive and --allow-path only narrow it. Destructive tools \
-ask for confirmation unless --yes is given. Every toolset is enabled unless --toolsets is given.";
+Settings: the same as for `serve`: access (approved on this Mac on macOS), directories, \
+toolsets, limits and custom tools come from the profile and are changed with `rustore-mcp ui`. \
+With toolsets on demand, every toolset is available. Destructive tools ask for confirmation \
+unless --yes is given.";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = CALL_HELP)]
@@ -41,76 +42,28 @@ pub struct CallCommand {
     /// Profile with the RuStore API key [default: default].
     #[arg(long)]
     pub profile: Option<String>,
-    /// Limit the access to write (the profile must allow it).
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Limit the access to destructive (the profile must allow it).
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Limit the extra directories of the profile to this one. Repeatable.
-    #[arg(long, value_name = "DIR")]
-    pub allow_path: Vec<PathBuf>,
-    /// Comma-separated toolsets to enable [default: all].
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Additional custom tools file. Repeatable.
-    #[arg(long, value_name = "PATH")]
-    pub tools_file: Vec<PathBuf>,
-    /// Timeout of one API request, in seconds.
-    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECS)]
-    pub timeout: u64,
-    /// Maximum size of a tool result; larger results are an error.
-    #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
-    pub max_response_bytes: usize,
     #[command(flatten)]
     pub call: CallArgs,
 }
 
-impl CallCommand {
-    /// Аргументы `serve`, с которыми собирается сервер.
-    pub fn serve_args(&self) -> ServeArgs {
-        ServeArgs {
-            allow_write: self.allow_write,
-            allow_destructive: self.allow_destructive,
-            toolsets: if self.toolsets.is_empty() {
-                vec![rustore_mcp_core::ALL_TOOLSETS.to_owned()]
-            } else {
-                self.toolsets.clone()
-            },
-            tools_file: self.tools_file.clone(),
-            allow_path: self.allow_path.clone(),
-            timeout: self.timeout,
-            max_response_bytes: self.max_response_bytes,
-            ..ServeArgs::local(self.profile.as_deref().unwrap_or(DEFAULT_PROFILE))
-        }
-    }
-}
-
 pub async fn run(args: CallCommand) -> anyhow::Result<ExitCode> {
-    init_logging(None)?;
     let repo = ProfileRepo::open_default()?;
     let approvals = approval::platform_store(EXE_STEM);
-    let setup = Setup::load(
-        &args.serve_args(),
-        &KeyringStore,
-        &repo,
-        approvals.as_deref(),
-    )?;
-    if let Some(warning) = &setup.warning {
-        eprintln!("{EXE_STEM}: {warning}");
-    }
+    let settings =
+        ServeSettings::load(args.profile.as_deref(), &repo, approvals.as_deref())?.for_console()?;
+    settings.init_logging()?;
+    let setup = Setup::load(&settings, &KeyringStore, &repo)?;
+    settings.print_warning();
     let outcome = call_with(setup, &args.call, &mut TerminalIo::default()).await?;
     Ok(ExitCode::from(outcome.exit_code()))
 }
 
 /// Собирает сервер из `setup` и выполняет `call`. Отдельно от [`run`] для тестов.
 pub async fn call_with(
-    mut setup: Setup,
+    setup: Setup,
     args: &CallArgs,
     io: &mut dyn call::CallIo,
 ) -> anyhow::Result<call::CallOutcome> {
-    // Профиль может включать наборы по запросу; в консоли они не нужны.
-    setup.options.dynamic_toolsets = false;
     let session = Session::start(setup.server()?)
         .await
         .map_err(|err| anyhow!(err))?;
@@ -177,7 +130,11 @@ mod tests {
         repo.upsert("ci", settings).unwrap();
         let store = MemoryStore::new();
         store.set("ci", &testing::api_key()).unwrap();
-        let mut setup = Setup::load(&args.serve_args(), &store, &repo, None).unwrap();
+        let settings = ServeSettings::load(args.profile.as_deref(), &repo, None)
+            .unwrap()
+            .for_console()
+            .unwrap();
+        let mut setup = Setup::load(&settings, &store, &repo).unwrap();
         setup.config.base_url = api.uri().parse().unwrap();
         // В тестах текущий бинарник — тестовый, подкоманды `jq-worker` у него нет.
         setup.options.jq = rustore_mcp_core::JqRunner::in_process();
@@ -195,26 +152,54 @@ mod tests {
     }
 
     #[test]
-    fn parses_flags_and_tool_arguments() {
+    fn options_go_before_the_first_tool_argument() {
         let args = parse(&[
             "--profile",
             "ci",
-            "--allow-write",
+            "--yes",
             "list_apps",
             "pageSize=5",
             "appName=Demo",
         ]);
+        assert_eq!(args.profile.as_deref(), Some("ci"));
         assert_eq!(args.call.tool.as_deref(), Some("list_apps"));
         assert_eq!(args.call.params, ["pageSize=5", "appName=Demo"]);
-        let serve = args.serve_args();
-        assert_eq!(serve.toolsets, ["all"]);
-        assert_eq!(serve.profile.as_deref(), Some("ci"));
-        assert!(serve.allow_write && !serve.dynamic_toolsets && !serve.http);
-        assert_eq!(
-            parse(&["--toolsets", "apps"]).serve_args().toolsets,
-            ["apps"]
-        );
-        assert_eq!(parse(&[]).serve_args().profile.as_deref(), Some("default"));
+        assert!(args.call.yes);
+        assert_eq!(parse(&[]).profile, None);
+        let args = parse(&["list_apps", "--yes", "pageSize=5", "--raw"]);
+        assert!(args.call.yes && !args.call.raw);
+        assert_eq!(args.call.params, ["pageSize=5", "--raw"]);
+        // Настройки — только из профиля.
+        for option in [
+            "--allow-write",
+            "--allow-destructive",
+            "--allow-path=/srv",
+            "--toolsets=all",
+            "--tools-file=t.toml",
+            "--timeout=5",
+            "--max-response-bytes=5",
+        ] {
+            assert!(
+                Wrapper::try_parse_from(["call", option, "list_apps"]).is_err(),
+                "{option}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn static_toolsets_of_the_profile_are_used() {
+        let api = MockServer::start().await;
+        let args = parse(&["--profile", "ci"]);
+        let settings = ProfileSettings {
+            toolsets: vec!["apps".into()],
+            ..ProfileSettings::default()
+        };
+        let (_dir, setup) = load_setup(&args, settings, &api);
+        let mut io = BufferIo::default();
+        call_with(setup, &args.call, &mut io).await.unwrap();
+        let list = String::from_utf8(io.out).unwrap();
+        assert!(list.contains("list_apps"), "{list}");
+        assert!(!list.contains("list_payments_by_date"), "{list}");
     }
 
     #[tokio::test]
@@ -277,20 +262,5 @@ mod tests {
         assert!(err.to_string().contains("delete_review_answer"), "{err}");
         assert_eq!(io.asked.len(), 1);
         assert!(api.received_requests().await.unwrap().is_empty());
-    }
-
-    #[test]
-    fn flags_beyond_the_profile_are_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = ProfileRepo::in_dir(dir.path());
-        repo.upsert("ci", settings(false, false)).unwrap();
-        let store = MemoryStore::new();
-        store.set("ci", &testing::api_key()).unwrap();
-        let args = parse(&["--profile", "ci", "--allow-write"]);
-        let err = Setup::load(&args.serve_args(), &store, &repo, None)
-            .err()
-            .unwrap();
-        let text = format!("{err:#}");
-        assert!(text.contains("`rustore-mcp ui` (profile `ci`)"), "{text}");
     }
 }

@@ -171,7 +171,7 @@ impl ApiKey {
         })
     }
 
-    /// Ключ из содержимого файла ключа (`auth login --key-file`, `serve --http --key-file`):
+    /// Ключ из содержимого файла ключа (`auth login --key-file`, `key_file` HTTP-режима):
     ///
     /// - JSON `{"keyId": "...", "privateKey": "..."}` (или `{"key_id", "client_secret"}`,
     ///   как у Gradle-плагина публикации RuStore) — `keyId` из файла; `key_id`, если задан,
@@ -198,9 +198,7 @@ impl ApiKey {
                 (Some(stored), Some(given)) => {
                     if KeyId::new(stored)? != KeyId::new(given)? {
                         return Err(KeyError::InvalidKeyFile(
-                            "the `keyId` in the file differs from the key ID given with \
-                             --key-id"
-                                .into(),
+                            "the `keyId` in the file differs from the given key ID".into(),
                         ));
                     }
                     stored

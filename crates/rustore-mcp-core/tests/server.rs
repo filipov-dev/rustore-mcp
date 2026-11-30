@@ -150,7 +150,7 @@ async fn read_only_server_end_to_end() {
     assert!(message.contains("Приложение не найдено."), "{message}");
     assert!(!message.contains(TEST_TOKEN));
 
-    // Инструмент записи не зарегистрирован, вызов объясняет, какой флаг нужен.
+    // Инструмент записи не зарегистрирован, вызов объясняет, какой доступ нужен.
     let result = call(
         &client,
         "create_draft_version",
@@ -741,7 +741,7 @@ async fn api_request_respects_the_access_level() {
     .await;
     assert_eq!(result.is_error, Some(false), "{}", text(&result));
 
-    // Запись и удаление: понятный отказ с нужным флагом.
+    // Запись и удаление: понятный отказ с нужным доступом.
     let result = call(
         &client,
         "api_request",
@@ -795,7 +795,7 @@ async fn api_request_respects_the_access_level() {
     .await;
     assert!(text(&result).contains("full URLs"));
 
-    // `api_search` находит выключенные операции и называет флаги.
+    // `api_search` находит выключенные операции и говорит, что их включает.
     let result = call(&client, "api_search", json!({"query": "черновик"})).await;
     assert_eq!(result.is_error, Some(false), "{}", text(&result));
     let value: Value = serde_json::from_str(&text(&result)).unwrap();
@@ -815,8 +815,11 @@ async fn api_request_respects_the_access_level() {
         .iter()
         .find(|r| r["tool_name"] == "create_draft_version")
         .unwrap();
-    assert_eq!(post["enable_with"], "--toolsets releases");
+    assert!(post.get("enable_with").is_none(), "{post}");
+    assert_eq!(post["toolset"], "releases");
     assert_eq!(post["needs_access"], "write");
+    let note = post["note"].as_str().unwrap();
+    assert!(note.contains("toolset is not enabled either"), "{note}");
 
     let result = call(&client, "api_search", json!({"query": "rating"})).await;
     let value: Value = serde_json::from_str(&text(&result)).unwrap();
@@ -835,7 +838,7 @@ async fn api_request_respects_the_access_level() {
 }
 
 #[tokio::test]
-async fn api_request_writes_with_flags() {
+async fn api_request_writes_with_write_access() {
     let api = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(format!("{APP}/version")))
@@ -981,7 +984,7 @@ async fn composite_tools_end_to_end() {
     assert_eq!(result.is_error, Some(true));
     assert!(text(&result).contains("size"), "{}", text(&result));
 
-    // Инструмент выше уровня сервера объясняет, какой флаг нужен.
+    // Инструмент выше уровня сервера объясняет, какой доступ нужен.
     let result = call(&client, "fake_write_summary", json!({})).await;
     assert_eq!(result.is_error, Some(true));
     assert!(

@@ -164,7 +164,7 @@ pub struct ParamDef {
 /// Набор инструментов — раздел справочника (тег спецификации).
 #[derive(Debug, Clone, Copy)]
 pub struct ToolsetDef {
-    /// Короткое английское имя для `--toolsets`, например `reviews`.
+    /// Короткое английское имя для настроек, например `reviews`.
     pub slug: &'static str,
     /// Тег спецификации (название раздела справочника).
     pub tag: &'static str,

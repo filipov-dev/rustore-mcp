@@ -1,0 +1,38 @@
+# Пример настроек HTTP-режима для compose.yaml. Скопируйте его и впишите хеш своего токена:
+#
+#   cp http.example.toml http.toml
+#
+# Все поля описаны в docs/http.md. Файл читается при запуске: после изменений перезапустите
+# сервер. Читать его должен пользователь контейнера (uid 10001); секретов в нём нет.
+
+# Внутри контейнера — все интерфейсы; на хосте compose.yaml публикует порт только на
+# loopback.
+listen = "0.0.0.0:8766"
+# Имя сервиса — для других контейнеров этой сети (http://rustore-mcp:8766/mcp). Сюда же
+# добавьте имя reverse proxy, если он передаёт исходный Host.
+allowed_hosts = ["rustore-mcp"]
+# Ключ RuStore API из секрета Docker. Если в файле только приватный ключ, укажите ещё key_id.
+key_file = "/run/secrets/rustore-key"
+# key_id = "ID вашего ключа"
+# Учётные данные push из второго секрета (набор push).
+# push_file = "/run/secrets/rustore-push"
+
+# Потолок для токенов: read, write или destructive.
+access = "read"
+# toolsets = ["apps", "releases", "reviews"]
+# tools_file = ["/etc/rustore-mcp/tools.toml"]
+# timeout = 60
+# max_response_bytes = 262144
+# log_level = "info"
+
+# По записи на клиента. Новый токен и его хеш:
+#   TOKEN=$(openssl rand -hex 32)
+#   printf %s "$TOKEN" | sha256sum
+# Нули ниже ни одному токену не соответствуют: замените их своим хешем.
+[[tokens]]
+name = "reader"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+# Доступ токена не выше доступа сервера (по умолчанию read), наборы — по умолчанию наборы
+# сервера.
+# access = "write"
+# toolsets = ["apps"]

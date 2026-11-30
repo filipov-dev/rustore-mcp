@@ -2,10 +2,10 @@
 //! приватный ключ) — в системном хранилище под именем профиля.
 //!
 //! В файле профилей нет ключей и других секретов: только MCP-клиент, имена пакетов приложений
-//! по умолчанию (подсказка агенту), права сервера (уровень доступа и каталоги `allow_path`) и
-//! наборы инструментов. keyId тоже лежит в
-//! системном хранилище вместе с ключом: так запись ключа самодостаточна, а файл профилей
-//! можно показывать.
+//! по умолчанию (подсказка агенту) и настройки сервера ([`ProfileSettings::config`]): права,
+//! наборы, файлы пользовательских инструментов и параметры запуска. Настройки сервера меняет
+//! только `rustore-mcp ui`. keyId тоже лежит в системном хранилище вместе с ключом: так запись
+//! ключа самодостаточна, а файл профилей можно показывать.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,8 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use mcp_kit::ProfileAccess;
-use rustore_api::ApiKey;
-use rustore_api::auth::{AuthError, KeyStore, KeyringStore};
+use mcp_kit::settings::{Limits, ProfileConfig};
 use serde::{Deserialize, Serialize};
 
 /// Переменная окружения, которая переопределяет каталог конфигурации (нужна для тестов).
@@ -39,47 +38,75 @@ pub struct ProfileSettings {
     /// Имена пакетов приложений по умолчанию: подсказка агенту в инструкциях сервера.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<String>,
-    /// Разрешены операции записи (флаг `serve --allow-write` только сужает).
+    /// Разрешены операции записи.
     pub allow_write: bool,
-    /// Разрешены удаляющие операции (флаг `serve --allow-destructive` только сужает).
+    /// Разрешены операции уровня удаления (подразумевает запись).
     pub allow_destructive: bool,
-    /// Дополнительные каталоги для локальных файлов инструментов (`serve --allow-path`
-    /// только сужает их). Абсолютные пути.
+    /// Дополнительные каталоги для локальных файлов инструментов. Абсолютные пути.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_path: Vec<PathBuf>,
-    /// Включённые наборы инструментов (`serve --toolsets`); пустой список — набор по умолчанию.
+    /// Включённые наборы инструментов; пустой список — наборы по умолчанию.
     pub toolsets: Vec<String>,
-    /// Наборы инструментов включаются агентом по запросу (`serve --dynamic-toolsets`).
-    /// Не записывается, если выключено: файл остаётся читаемым прежними версиями.
+    /// Наборы инструментов включаются агентом по запросу.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_toolsets: bool,
+    /// Файлы пользовательских инструментов, кроме `tools.toml`. Абсолютные пути.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools_file: Vec<PathBuf>,
+    /// Таймаут одного запроса к API, секунды.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    /// Предел ответа агенту, байт.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<usize>,
+    /// Уровень или фильтр логов.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
 }
 
 impl ProfileSettings {
-    /// Действующее разрешение на запись: удаление подразумевает запись.
-    pub fn writes_allowed(&self) -> bool {
-        self.allow_write || self.allow_destructive
-    }
-
-    /// Приводит флаги доступа к действующему уровню: `allow_destructive` включает `allow_write`.
+    /// Приводит права к действующему уровню: `allow_destructive` включает `allow_write`.
     pub fn normalized(mut self) -> Self {
-        self.allow_write = self.writes_allowed();
+        self.allow_write |= self.allow_destructive;
         self
     }
 
-    /// Права профиля: уровень доступа и каталоги. Флаги `serve` их только сужают, на macOS
-    /// они ещё и сверяются с одобренными (см. [`mcp_kit::approval`]).
-    pub fn access(&self) -> ProfileAccess {
-        ProfileAccess::new(
-            mcp_kit::AccessLevel::from_flags(self.allow_write, self.allow_destructive),
-            self.allow_path.clone(),
-        )
+    /// Настройки сервера. Права на macOS действуют в пределах одобренных
+    /// (см. [`mcp_kit::approval`]).
+    pub fn config(&self) -> ProfileConfig {
+        ProfileConfig {
+            access: ProfileAccess::new(
+                mcp_kit::AccessLevel::from_flags(self.allow_write, self.allow_destructive),
+                self.allow_path.clone(),
+            ),
+            toolsets: self.toolsets.clone(),
+            dynamic_toolsets: self.dynamic_toolsets,
+            tools_file: self.tools_file.clone(),
+            limits: Limits {
+                timeout: self.timeout,
+                max_response_bytes: self.max_response_bytes,
+                log_level: self.log_level.clone(),
+            },
+        }
     }
 
-    /// Записывает права в настройки.
-    pub fn set_access(&mut self, access: &ProfileAccess) {
+    /// Записывает настройки сервера. Клиент и имена пакетов не меняются.
+    pub fn set_config(&mut self, config: &ProfileConfig) {
+        let ProfileConfig {
+            access,
+            toolsets,
+            dynamic_toolsets,
+            tools_file,
+            limits,
+        } = config.clone();
         (self.allow_write, self.allow_destructive) = access.level.to_flags();
-        self.allow_path = access.allow_path.clone();
+        self.allow_path = access.allow_path;
+        self.toolsets = toolsets;
+        self.dynamic_toolsets = dynamic_toolsets;
+        self.tools_file = tools_file;
+        self.timeout = limits.timeout;
+        self.max_response_bytes = limits.max_response_bytes;
+        self.log_level = limits.log_level;
     }
 }
 
@@ -141,12 +168,18 @@ impl ProfileRepo {
         Ok(self.load()?.profiles.remove(name))
     }
 
+    /// Настройки профиля; если его нет в файле — по умолчанию (только чтение).
+    pub fn settings(&self, name: &str) -> anyhow::Result<ProfileSettings> {
+        validate_profile_name(name)?;
+        Ok(self.get(name)?.unwrap_or_default())
+    }
+
     /// Все профили файла по имени.
     pub fn list(&self) -> anyhow::Result<BTreeMap<String, ProfileSettings>> {
         Ok(self.load()?.profiles)
     }
 
-    /// Создаёт или заменяет профиль. Флаги доступа сохраняются нормализованными
+    /// Создаёт или заменяет профиль. Права сохраняются нормализованными
     /// (см. [`ProfileSettings::normalized`]).
     pub fn upsert(&self, name: &str, settings: ProfileSettings) -> anyhow::Result<()> {
         validate_profile_name(name)?;
@@ -216,49 +249,8 @@ pub fn validate_package_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Профиль, готовый к работе: настройки и ключ RuStore API.
-#[derive(Debug, Clone)]
-pub struct Profile {
-    pub settings: ProfileSettings,
-    pub key: ApiKey,
-}
-
-/// Загружает профиль: настройки из `profiles.toml` и ключ из системного хранилища.
-///
-/// Отсутствие ключа — понятная пользователю ошибка с подсказкой, как его сохранить.
-// `serve` загружает профиль через `load_profile_with` с явным хранилищем.
-#[allow(dead_code)]
-pub fn load_profile(name: &str) -> anyhow::Result<Profile> {
-    load_profile_with(&ProfileRepo::open_default()?, &KeyringStore, name)
-}
-
-/// То же, что [`load_profile`], с явными файлом профилей и хранилищем ключей.
-pub fn load_profile_with(
-    repo: &ProfileRepo,
-    store: &dyn KeyStore,
-    name: &str,
-) -> anyhow::Result<Profile> {
-    validate_profile_name(name)?;
-    let settings = repo.get(name)?.unwrap_or_default();
-    let key = match store.get(name) {
-        Ok(key) => key,
-        Err(err @ (AuthError::NotFound { .. } | AuthError::Corrupted { .. })) => {
-            return Err(err.into());
-        }
-        Err(err) => {
-            return Err(anyhow::Error::new(err).context(format!(
-                "cannot load the RuStore API key of profile `{name}`"
-            )));
-        }
-    };
-    Ok(Profile { settings, key })
-}
-
 #[cfg(test)]
 mod tests {
-    use rustore_api::auth::MemoryStore;
-    use rustore_api::testing;
-
     use super::*;
 
     fn sample() -> ProfileSettings {
@@ -270,35 +262,99 @@ mod tests {
             allow_path: vec![],
             toolsets: vec!["apps".into()],
             dynamic_toolsets: true,
+            tools_file: vec![],
+            timeout: None,
+            max_response_bytes: None,
+            log_level: None,
         }
     }
 
     #[test]
-    fn access_round_trip() {
+    fn config_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let repo = ProfileRepo::in_dir(dir.path());
         let mut settings = sample();
-        assert_eq!(settings.access().level, mcp_kit::AccessLevel::Write);
-        let root = dir.path().join("files");
-        settings.set_access(&ProfileAccess::new(
-            mcp_kit::AccessLevel::Destructive,
-            vec![root.clone()],
-        ));
+        assert_eq!(settings.config().access.level, mcp_kit::AccessLevel::Write);
+        let config = ProfileConfig {
+            access: ProfileAccess::new(
+                mcp_kit::AccessLevel::Destructive,
+                vec![dir.path().join("files")],
+            ),
+            toolsets: vec!["reviews".into()],
+            dynamic_toolsets: false,
+            tools_file: vec![dir.path().join("my-tools.toml")],
+            limits: Limits {
+                timeout: Some(15),
+                max_response_bytes: Some(4096),
+                log_level: Some("rustore_mcp=debug".into()),
+            },
+        };
+        settings.set_config(&config);
         assert!(settings.allow_write && settings.allow_destructive);
         repo.upsert("work", settings.clone()).unwrap();
         let text = fs::read_to_string(repo.path()).unwrap();
-        assert!(text.contains("allow_path = ["), "{text}");
+        for field in [
+            "allow_path = [",
+            "tools_file = [",
+            "timeout = 15",
+            "max_response_bytes = 4096",
+            "log_level = \"rustore_mcp=debug\"",
+        ] {
+            assert!(text.contains(field), "{field}: {text}");
+        }
         let loaded = repo.get("work").unwrap().unwrap();
-        assert_eq!(loaded.access().allow_path, vec![root]);
         assert_eq!(loaded, settings);
-        settings.set_access(&ProfileAccess::read_only());
-        assert!(!settings.allow_write && !settings.allow_destructive);
-        assert!(settings.allow_path.is_empty());
-        assert_eq!(repo.list().unwrap().len(), 1);
-        // Без каталогов поле не записывается: файл читают и прежние версии.
-        repo.upsert("plain", sample()).unwrap();
+        assert_eq!(loaded.config(), config);
+
+        // Настройки по умолчанию убирают необязательные поля; клиент и пакеты остаются.
+        settings.set_config(&ProfileConfig::default());
+        repo.upsert("work", settings).unwrap();
         let text = fs::read_to_string(repo.path()).unwrap();
-        assert_eq!(text.matches("allow_path").count(), 1, "{text}");
+        for field in [
+            "allow_path",
+            "dynamic_toolsets",
+            "tools_file",
+            "timeout",
+            "max_response_bytes",
+            "log_level",
+        ] {
+            assert!(!text.contains(field), "{field}: {text}");
+        }
+        let loaded = repo.get("work").unwrap().unwrap();
+        assert_eq!(loaded.config(), ProfileConfig::default());
+        assert_eq!(loaded.client, sample().client);
+        assert_eq!(loaded.packages, sample().packages);
+    }
+
+    #[test]
+    fn files_of_earlier_versions_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        let text = "[profiles.codex]
+client = \"codex\"
+packages = [\"com.example.app\"]
+allow_write = true
+allow_destructive = false
+toolsets = [\"apps\"]
+dynamic_toolsets = true
+";
+        fs::write(repo.path(), text).unwrap();
+        let settings = repo.get("codex").unwrap().unwrap();
+        assert_eq!(settings, sample());
+        // Без новых настроек файл пишется так же, как прежними версиями.
+        repo.upsert("codex", settings).unwrap();
+        assert_eq!(fs::read_to_string(repo.path()).unwrap(), text);
+    }
+
+    #[test]
+    fn missing_profile_has_default_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        repo.upsert("codex", sample()).unwrap();
+        assert_eq!(repo.settings("codex").unwrap(), sample());
+        assert_eq!(repo.settings("new").unwrap(), ProfileSettings::default());
+        assert!(repo.settings("bad name").is_err());
+        assert_eq!(repo.list().unwrap().len(), 1);
     }
 
     #[test]
@@ -358,7 +414,7 @@ mod tests {
         fs::write(repo.path(), "[profiles.old]\nallow_destructive = true\n").unwrap();
         let old = repo.get("old").unwrap().unwrap();
         assert!(!old.allow_write);
-        assert!(old.writes_allowed());
+        assert_eq!(old.config().access.level, mcp_kit::AccessLevel::Destructive);
 
         let settings = ProfileSettings {
             allow_destructive: true,
@@ -410,29 +466,5 @@ mod tests {
         ] {
             assert!(validate_package_name(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn load_profile_requires_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = ProfileRepo::in_dir(dir.path());
-        let store = MemoryStore::new();
-        repo.upsert("codex", sample()).unwrap();
-
-        let err = load_profile_with(&repo, &store, "codex").unwrap_err();
-        assert!(
-            err.to_string().contains("auth login --profile codex"),
-            "{err}"
-        );
-
-        store.set("codex", &testing::api_key()).unwrap();
-        let profile = load_profile_with(&repo, &store, "codex").unwrap();
-        assert_eq!(profile.settings, sample());
-        assert_eq!(profile.key.key_id().as_str(), testing::TEST_KEY_ID);
-
-        // Ключ без записи в файле профилей: настройки по умолчанию.
-        store.set("bare", &testing::api_key()).unwrap();
-        let profile = load_profile_with(&repo, &store, "bare").unwrap();
-        assert_eq!(profile.settings, ProfileSettings::default());
     }
 }

@@ -1,6 +1,6 @@
 # Установка и обновление
 
-`rustore-mcp` — один бинарник: и MCP-сервер (`serve`), и CLI для настройки (`connect`, `auth`). Готовые сборки есть для macOS, Linux и Windows; на других платформах соберите бинарник из исходников.
+`rustore-mcp` — один бинарник: и MCP-сервер (`serve`), и CLI (`connect`, `auth`, `key exec`, `tools`, `call`, `ui`). Готовые сборки есть для macOS, Linux и Windows; на других платформах соберите бинарник из исходников.
 
 ## Платформы
 
@@ -73,7 +73,7 @@ brew update && brew upgrade filipov-dev/tap/rustore-mcp
 brew uninstall filipov-dev/tap/rustore-mcp
 ```
 
-`connect` записывает в конфигурацию клиента путь `…/bin/rustore-mcp`, а не путь внутри `Cellar`, поэтому после `brew upgrade` клиенты запускают новую версию без повторного подключения.
+На macOS `connect` записывает в конфигурацию клиента путь, по которому был запущен бинарник, не раскрывая символических ссылок. Если запускать его как `rustore-mcp` из `PATH` Homebrew, в записи окажется ссылка `…/bin/rustore-mcp`, и после `brew upgrade` клиенты запускают новую версию без повторного подключения. В Linux система сообщает программе путь внутри `Cellar` с номером версии, и после обновления он перестаёт работать: повторите `connect` (или нажмите `f` на вкладке Clients в `rustore-mcp ui`) либо один раз впишите в конфигурацию клиента путь, который печатает `command -v rustore-mcp`.
 
 ## Готовый архив
 
@@ -161,7 +161,7 @@ cargo install --path crates/rustore-mcp
 
 ## Docker
 
-Для [HTTP-режима](http.md#docker) в репозитории есть `Dockerfile` и `compose.yaml`: образ собирается из исходников.
+Для [HTTP-режима](http.md#docker) в репозитории есть `Dockerfile`, `compose.yaml` и пример настроек `http.example.toml`: образ собирается из исходников.
 
 ## Первое подключение
 
@@ -170,6 +170,6 @@ cargo install --path crates/rustore-mcp
 ## Удаление
 
 1. Отключите сервер в клиентах: `claude mcp remove --scope user rustore`, таблица `[mcp_servers.rustore]` в `~/.codex/config.toml` или запись `rustore` в конфигурации другого клиента.
-2. Удалите ключи и настройки профилей: `rustore-mcp auth logout --profile <профиль> --forget` для каждого профиля.
+2. Удалите ключи, настройки профилей и одобрения прав: `rustore-mcp auth logout --profile <профиль> --forget` для каждого профиля.
 3. Удалите ключи, которые больше не нужны, в консоли RuStore («Компания → RuStore API»).
 4. Удалите бинарник (`brew uninstall filipov-dev/tap/rustore-mcp` или файл из `PATH`) и, если осталась, папку `~/.config/rustore-mcp` (в Windows — `%APPDATA%\rustore-mcp`).

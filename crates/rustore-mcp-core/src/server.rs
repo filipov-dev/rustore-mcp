@@ -174,7 +174,7 @@ impl RuStoreServer {
     ) -> Result<CallToolResult, ErrorData> {
         let registry = self.registry();
         let Some(tool) = registry.get(name) else {
-            // Известный, но выключенный инструмент: агенту объясняем, какой флаг нужен.
+            // Известный, но выключенный инструмент: агенту объясняем, что его включает.
             return match registry.unavailable_reason(name) {
                 Some(reason) => Ok(failure(&ToolError::new(reason))),
                 None => Err(ErrorData::invalid_params(
@@ -765,7 +765,7 @@ pub fn server_instructions(
              and `upload_screenshot*`, `save_to` of downloads such as `export_reviews_csv`) take \
              a path (absolute, or relative to the server's working directory) inside the allowed \
              directories: {roots}. Other paths are rejected; the user can allow more \
-             directories for the server's profile with `rustore-mcp ui`. Downloads never \
+             directories for the server's profile in `rustore-mcp ui`. Downloads never \
              overwrite existing files. Large content (review CSV \
              exports) is never returned in responses: it is saved to `save_to`.\n",
             roots = files.describe_roots(),
@@ -819,7 +819,7 @@ pub fn server_instructions(
     };
     // Выпуск версии составными инструментами набора `releases`. Говорим о нём всегда, а не
     // только когда они зарегистрированы: в динамическом режиме набор включают позже, а вызов
-    // инструмента выше уровня доступа объясняет, какой флаг нужен. `upload_build` работает с
+    // инструмента выше уровня доступа объясняет, какой доступ нужен. `upload_build` работает с
     // локальными файлами и в HTTP-режиме не регистрируется.
     let release_flow = if options.local_machine {
         " The composite tools of the `releases` toolset cover this flow in fewer calls: \
@@ -983,7 +983,7 @@ fn access_text(level: AccessLevel, local: bool) -> &'static str {
              publishing, rollout percentage, archiving, public replies to reviews, refunds, \
              cancellations and confirmations of purchases and subscriptions, granting and \
              revoking access, sending push notifications) with `destructive` access (the user \
-             does it with `rustore-mcp ui`, then restarts the client). If a task needs them, ask \
+             does it in `rustore-mcp ui`, then restarts the client). If a task needs them, ask \
              the user instead of looking for workarounds."
         }
         (AccessLevel::Read, false) => {
@@ -1129,12 +1129,7 @@ mod tests {
             ..ServerOptions::default()
         };
         let text = instructions(&remote, &FilePolicy::disabled());
-        for absent in [
-            "auth login",
-            "--allow-path",
-            "allowed directories",
-            "rustore-mcp ui",
-        ] {
+        for absent in ["auth login", "allowed directories", "rustore-mcp ui"] {
             assert!(!text.contains(absent), "{absent}: {text}");
         }
         assert!(text.contains("HTTP mode"), "{text}");

@@ -142,6 +142,7 @@ pub mod testing {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::profiles::{ProfileRepo, ProfileSettings};
 
     /// Проверка без сети: заданный итог или ошибка, запоминает проверенные keyId.
     #[derive(Debug, Default)]
@@ -173,6 +174,20 @@ pub mod testing {
                 Some(message) => Err(anyhow!("{message}")),
                 None => Ok(CheckOutcome { apps: self.apps }),
             }
+        }
+    }
+
+    /// Пока ключ проверяется, настройки профиля меняют в другом окне (`ui`).
+    pub struct EditingVerifier<'a> {
+        pub repo: &'a ProfileRepo,
+        pub profile: &'a str,
+        pub settings: ProfileSettings,
+    }
+
+    impl KeyVerifier for EditingVerifier<'_> {
+        async fn check(&self, _key: &ApiKey) -> anyhow::Result<CheckOutcome> {
+            self.repo.upsert(self.profile, self.settings.clone())?;
+            Ok(CheckOutcome { apps: Some(1) })
         }
     }
 }

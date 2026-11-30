@@ -3,7 +3,7 @@
 //! Строится один раз при запуске из `rustore_api::spec::operations()` с учётом
 //! [`ServerOptions`]: инструменты выше `max_access` и вне включённых наборов не регистрируются,
 //! поэтому не видны в `tools/list` и не вызываются. Для незарегистрированных, но известных
-//! инструментов [`ToolRegistry::unavailable_reason`] объясняет, какой флаг их включает.
+//! инструментов [`ToolRegistry::unavailable_reason`] объясняет, что их включает.
 //!
 //! Без [`ServerOptions::local_machine`] (HTTP-режим) не регистрируются операции с файловыми
 //! аргументами (загрузка APK, AAB, иконки и скриншотов) и операции с двоичным ответом (скачивание файлов): файлы
@@ -13,7 +13,7 @@
 //! фильтр ответа `jq` ([`crate::jq`]) у операций с JSON-ответом и обязательный аргумент
 //! `save_to` (куда сохранить файл) у операций с двоичным ответом.
 //!
-//! Кроме операций, всегда (независимо от `--toolsets`) регистрируются `api_search` (поиск по
+//! Кроме операций, всегда (независимо от наборов) регистрируются `api_search` (поиск по
 //! всем операциям, только чтение) и `api_request` (запрос к любому пути API в пределах уровня
 //! доступа сервера; аннотации — по максимальному уровню).
 //!
@@ -378,10 +378,10 @@ impl ToolRegistry {
                 ));
             }
             return Some(format!(
-                "tool `{name}` belongs to toolset `{}`, which is not enabled; ask the user to add \
-                 it to --toolsets (enabled: {})",
+                "tool `{name}` belongs to toolset `{}`, which is not enabled (enabled: {}); {}",
                 op.toolset,
-                self.toolsets.join(", ")
+                self.toolsets.join(", "),
+                toolset_hint(self.local_files)
             ));
         }
         None
@@ -416,9 +416,10 @@ impl ToolRegistry {
                 ));
             }
             return Some(format!(
-                "tool `{name}` belongs to toolset `{slug}`, which is not enabled; ask the user to \
-                 add it to --toolsets (enabled: {})",
-                self.toolsets.join(", ")
+                "tool `{name}` belongs to toolset `{slug}`, which is not enabled (enabled: {}); \
+                 {}",
+                self.toolsets.join(", "),
+                toolset_hint(self.local_files)
             ));
         }
         None
@@ -668,31 +669,34 @@ pub fn access_name(access: AccessLevel) -> &'static str {
     }
 }
 
-/// Флаг сервера, который включает уровень доступа `access`. Действует только в HTTP-режиме:
-/// там уровень сервера задают флаги оператора; локальному серверу (stdio) права даёт профиль.
-pub fn access_flag(access: AccessLevel) -> &'static str {
-    match access {
-        AccessLevel::Read => "no extra flag",
-        AccessLevel::Write => "--allow-write",
-        AccessLevel::Destructive => "--allow-destructive",
-    }
-}
-
 /// Что пользователь делает, чтобы включить уровень `access`. Фраза продолжает «Ask the user
 /// to …».
 ///
-/// Локальный сервер (`local`, stdio): права — настройка профиля, флаги регистрации их не
-/// расширяют, а на macOS повышение ещё и одобряется Touch ID; поэтому подсказка — про
-/// `rustore-mcp ui`. HTTP-сервер: уровень задают флаги оператора при запуске.
+/// Локальный сервер (`local`, stdio): права — настройка профиля, на macOS повышение ещё и
+/// одобряется Touch ID; поэтому подсказка — про `rustore-mcp ui`. HTTP-сервер: права
+/// сервера и токенов доступа задаёт его файл настроек.
 pub fn access_hint(access: AccessLevel, local: bool) -> String {
     match (access, local) {
         (AccessLevel::Read, _) => "keep the read-only access".to_owned(),
         (level, true) => format!(
-            "allow `{}` access for the server's profile with `rustore-mcp ui` and restart the \
+            "allow `{}` access for the server's profile in `rustore-mcp ui` and restart the \
              MCP client",
             access_name(level)
         ),
-        (level, false) => format!("restart the server with {}", access_flag(level)),
+        (level, false) => format!(
+            "have `{}` access allowed in the HTTP config file of the server, for the server and \
+             for the access token",
+            access_name(level)
+        ),
+    }
+}
+
+/// Где включаются наборы инструментов, когда агент не включает их сам.
+pub fn toolset_hint(local: bool) -> &'static str {
+    if local {
+        "the user can enable it for the server's profile in `rustore-mcp ui`"
+    } else {
+        "it can be enabled in the HTTP config file of the server"
     }
 }
 
@@ -925,7 +929,7 @@ mod tests {
         let reason = write.unavailable_reason("delete_review_answer").unwrap();
         assert!(reason.contains("`destructive` access") && reason.contains("write access"));
 
-        // HTTP-сервер: уровень задают флаги оператора.
+        // HTTP-сервер: права — в его файле настроек.
         let remote = ToolRegistry::new(&ServerOptions {
             local_machine: false,
             ..options(AccessLevel::Read, None)
@@ -933,18 +937,27 @@ mod tests {
         .unwrap();
         let reason = remote.unavailable_reason("create_draft_version").unwrap();
         assert!(
-            reason.contains("restart the server with --allow-write"),
+            reason.contains("`write` access allowed in the HTTP config file"),
             "{reason}"
         );
+        assert!(!reason.contains("rustore-mcp ui"), "{reason}");
         assert_eq!(
             access_hint(AccessLevel::Read, true),
             "keep the read-only access"
         );
 
-        let catalog = ToolRegistry::new(&options(AccessLevel::Read, Some(&["catalog"]))).unwrap();
-        let reason = catalog.unavailable_reason("get_app_rating").unwrap();
-        assert!(reason.contains("toolset `reviews`"), "{reason}");
-        assert!(reason.contains("--toolsets"), "{reason}");
+        for (local_machine, place) in [(true, "`rustore-mcp ui`"), (false, "HTTP config file")] {
+            let catalog = ToolRegistry::new(&ServerOptions {
+                local_machine,
+                ..options(AccessLevel::Read, Some(&["catalog"]))
+            })
+            .unwrap();
+            let reason = catalog.unavailable_reason("get_app_rating").unwrap();
+            assert!(reason.contains("toolset `reviews`"), "{reason}");
+            assert!(reason.contains("(enabled: catalog)"), "{reason}");
+            assert!(reason.contains(place), "{reason}");
+            assert!(!reason.contains("--"), "{reason}");
+        }
     }
 
     #[test]

@@ -1,12 +1,11 @@
-//! `rustore-mcp ui` — TUI профилей ([`mcp_kit::tui`]): профили и их настройки, права и
-//! одобрение на macOS, регистрации в Claude Code и Codex, права ключа RuStore API и
-//! инструменты с вызовом.
+//! `rustore-mcp ui` — TUI профилей ([`mcp_kit::tui`]): профили и их настройки с одобрением
+//! прав на macOS, регистрации в Claude Code и Codex, права ключа RuStore API и инструменты
+//! с вызовом.
 //!
-//! Здесь только сервисная часть ([`RuStoreAdapter`]): чтение и запись `profiles.toml`,
-//! состояние ключа (замаскированный keyId, без самого ключа), проверка прав ключа
-//! инструментом `auth_check`, сборка сервера и повторная регистрация без флагов доступа.
-//! Сервер для инструментов собирается так же, как `serve` без флагов: права профиля,
-//! урезанные до одобренных.
+//! Здесь только сервисная часть ([`RuStoreAdapter`]): чтение, проверка и запись
+//! `profiles.toml`, состояние ключа (замаскированный keyId, без самого ключа), проверка
+//! прав ключа инструментом `auth_check`, сборка сервера и повторная регистрация командой
+//! `serve --profile <имя>`. Сервер для инструментов собирается так же, как для `call`.
 //!
 //! Права ключа RuStore API (методы и приложения) отмечаются в консоли RuStore и через API не
 //! читаются: `auth_check` узнаёт их пробными запросами чтения по разделам.
@@ -15,17 +14,19 @@ use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 use clap::Args;
-use mcp_kit::ProfileAccess;
 use mcp_kit::approval;
 use mcp_kit::call::Session;
 use mcp_kit::registrations::{self, Registration, ServerIdentity};
+use mcp_kit::removed;
+use mcp_kit::settings::{ProfileConfig, SettingsSpec, ToolsetChoice};
 use mcp_kit::tui::{self, Field, ProfileView, ServiceAdapter};
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use rustore_api::auth::{AuthError, KEYRING_SERVICE, KeyStore, KeyringStore};
+use rustore_mcp_core::available_toolsets;
 use serde_json::Value;
 
-use crate::cli::serve::{ServeArgs, Setup};
-use crate::clients::claude::{self, SystemRunner};
+use crate::cli::serve::{Preview, ServeSettings, Setup};
+use crate::clients::claude::{self, CommandRunner, SystemRunner};
 use crate::clients::{EXE_STEM, Scope, ServerSpec, codex};
 use crate::profiles::{DEFAULT_PROFILE, ProfileRepo, ProfileSettings};
 use crate::ui::CaptureUi;
@@ -38,17 +39,22 @@ const AUTH_CHECK_TOOL: &str = "auth_check";
 const NO_PROFILE_ENV: &str = "";
 
 const UI_HELP: &str = "\
-Shows the profiles in profiles.toml with their settings and the state of the RuStore API key \
-(the masked key ID, never the key), the access of each profile and whether it is approved, \
-where the server is registered in Claude Code and Codex and whether those registrations agree \
-with the profile, what the key may do in RuStore (checked with read-only requests, as \
-`rustore-mcp auth check`), and the tools the profile gives the agent.
+Tabs: 1 Profile (the state of the RuStore API key and the push credentials: the masked key ID, \
+never a key or token), 2 Settings, 3 Clients (where the server is registered in Claude Code and \
+Codex), 4 Account (what the key may do in RuStore, checked with read-only requests, as \
+`rustore-mcp auth check`), 5 Tools (the tools the profile gives the agent, and calls to them).
 
-The access (read, write or destructive, and the extra directories for local files) is changed \
-here: r, w and d set the level, a adds a directory, x removes one, s saves. On macOS, saving \
-more access than was approved asks for Touch ID or the macOS password; access that is not \
-approved does not take effect. f registers the selected entry again without access flags. \
-Press ? for the keys.";
+Settings is the only place to change the access (read, write or destructive, and the extra \
+directories for local files), toolsets, custom tools files, the request timeout, the response \
+limit and the log level. Right arrow goes to the rows, Enter or space changes a row, x removes \
+or resets it; r, w and d set the level, a adds a directory, t adds a tools file, * enables all \
+toolsets, 0 returns to the default toolsets, u undoes the changes and s saves them. On macOS, \
+saving more access than was approved asks for Touch ID or the macOS password; access that is \
+not approved does not take effect. Restart the MCP client to apply the settings.
+
+In Clients, f registers the selected entry again with only `serve --profile <NAME>`: entries \
+made by earlier versions contain flags that no longer exist. The profile may not contain what \
+was in those flags, so check its settings too.";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = UI_HELP)]
@@ -76,16 +82,12 @@ pub struct RuStoreAdapter<'a> {
 }
 
 impl RuStoreAdapter<'_> {
-    /// Сервер с правами профиля без флагов (как `serve` без флагов), со всеми наборами.
+    /// Сервер с настройками профиля, как для `call`.
     fn setup(&self, profile: &str) -> anyhow::Result<Setup> {
-        let args = ServeArgs {
-            toolsets: vec![rustore_mcp_core::ALL_TOOLSETS.to_owned()],
-            ..ServeArgs::local(profile)
-        };
         let approvals = approval::platform_store(EXE_STEM);
-        let mut setup = Setup::load(&args, self.keys, &self.repo, approvals.as_deref())?;
-        setup.options.dynamic_toolsets = false;
-        Ok(setup)
+        let settings =
+            ServeSettings::load(Some(profile), &self.repo, approvals.as_deref())?.for_console()?;
+        Setup::load(&settings, self.keys, &self.repo)
     }
 
     async fn session(&self, profile: &str) -> Result<Session, String> {
@@ -108,26 +110,15 @@ impl RuStoreAdapter<'_> {
         };
         let push = crate::cli::auth::push::describe(self.keys, name)
             .unwrap_or_else(|err| format!("cannot read the keychain: {err}"));
-        let list = |items: &[String], empty: &str| {
-            if items.is_empty() {
-                empty.to_owned()
-            } else {
-                items.join(", ")
-            }
+        let packages = if settings.packages.is_empty() {
+            "-".to_owned()
+        } else {
+            settings.packages.join(", ")
         };
         vec![
             Field::new("API key", key),
             Field::new("Push", push),
-            Field::new("Packages", list(&settings.packages, "-")),
-            Field::new("Toolsets", list(&settings.toolsets, "default")),
-            Field::new(
-                "Dynamic toolsets",
-                if settings.dynamic_toolsets {
-                    "on"
-                } else {
-                    "off"
-                },
-            ),
+            Field::new("Packages", packages),
             Field::new(
                 "Connected to",
                 settings.client.clone().unwrap_or_else(|| "-".into()),
@@ -159,22 +150,40 @@ impl ServiceAdapter for RuStoreAdapter<'_> {
             .iter()
             .map(|(name, settings)| ProfileView {
                 name: name.clone(),
-                access: settings.access(),
+                config: settings.config(),
                 fields: self.profile_fields(name, settings),
             })
             .collect())
     }
 
-    fn save_access(&self, profile: &str, access: &ProfileAccess) -> Result<(), String> {
-        let mut settings = self
-            .repo
-            .get(profile)
-            .map_err(|err| format!("{err:#}"))?
-            .unwrap_or_default();
-        settings.set_access(access);
-        self.repo
-            .upsert(profile, settings)
+    fn settings(&self) -> SettingsSpec {
+        SettingsSpec {
+            toolsets: available_toolsets()
+                .into_iter()
+                .map(|toolset| ToolsetChoice {
+                    slug: toolset.slug.to_owned(),
+                    description: toolset.description.to_owned(),
+                    default: toolset.default,
+                })
+                .collect(),
+            dynamic_toolsets: true,
+            grants: Vec::new(),
+        }
+    }
+
+    fn check_config(&self, config: &ProfileConfig) -> Result<(), String> {
+        Preview::new(config, &self.repo)
+            .map(drop)
             .map_err(|err| format!("{err:#}"))
+    }
+
+    fn save_config(&self, profile: &str, config: &ProfileConfig) -> Result<(), String> {
+        let save = || {
+            let mut settings = self.repo.settings(profile)?;
+            settings.set_config(config);
+            self.repo.upsert(profile, settings)
+        };
+        save().map_err(|err: anyhow::Error| format!("{err:#}"))
     }
 
     async fn check_account(&self, profile: &str) -> Result<Vec<Field>, String> {
@@ -209,6 +218,7 @@ impl ServiceAdapter for RuStoreAdapter<'_> {
 
     fn reregister(&self, registration: &Registration) -> Result<String, String> {
         reregister(
+            &mut SystemRunner,
             registration,
             &self.exe,
             self.codex_home.as_deref(),
@@ -299,70 +309,80 @@ fn report_fields(result: &CallToolResult) -> Vec<Field> {
     fields
 }
 
-/// Регистрирует запись заново: та же команда `serve --profile <профиль>` с теми же наборами,
-/// но без флагов доступа. Запись проекта (Claude Code) — только из каталога проекта.
-/// HTTP-регистрации не трогаются: права HTTP-сервера задают его флаги.
+/// Регистрирует запись заново: команда — этот бинарник, аргументы —
+/// [`Registration::repaired_args`]. В Codex остальное в записи сохраняется, а `claude mcp`
+/// заменяет запись целиком: запись с переменными окружения, запись `local` и запись другого
+/// проекта исправляются вручную. То, что это `serve` через stdio, проверил `mcp_kit`.
 fn reregister(
+    runner: &mut dyn CommandRunner,
     registration: &Registration,
     exe: &Path,
     codex_home: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<String, String> {
-    let serve = &registration.serve;
-    if serve.http {
-        return Err(format!(
-            "`{}` runs the server in HTTP mode, where the access comes from its flags; change \
-             that entry by hand",
-            registration.name
-        ));
-    }
-    let settings = ProfileSettings {
-        toolsets: serve.toolsets.clone(),
-        dynamic_toolsets: serve.dynamic_toolsets.unwrap_or(false),
-        ..ProfileSettings::default()
-    };
-    let spec = ServerSpec::new(&registration.name, exe, &serve.profile, &settings)
+    let name = registration.name.as_str();
+    let mut spec = ServerSpec::new(name, exe, &registration.serve.profile)
         .map_err(|err| format!("{err:#}"))?;
-    let mut ui = CaptureUi::default();
-    let done = match registration.client {
+    spec.args = registration.repaired_args();
+    let removed = if registration.serve.removed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ". Removed options: {}. The profile may not have these settings: check them on tab \
+             2 (Settings)",
+            removed::describe(&registration.serve.removed)
+        )
+    };
+    let by_hand = |reason: &str| {
+        format!(
+            "`{name}` {reason}; change its command there by hand to `{}`{removed}",
+            spec.display()
+        )
+    };
+
+    match registration.client {
         registrations::Client::ClaudeCode => {
             let scope = match &registration.scope {
                 registrations::Scope::User => Scope::User,
                 registrations::Scope::Project(dir) if Some(dir.as_path()) == cwd => Scope::Project,
-                other => {
-                    return Err(format!(
-                        "`{}` is registered for {other}; run `rustore-mcp connect claude-code \
-                         --scope project --name {} --profile {}` in that project",
-                        registration.name, registration.name, serve.profile
-                    ));
-                }
+                other => return Err(by_hand(&format!("is registered for {other}"))),
             };
-            claude::register(&mut SystemRunner, &mut ui, scope, &spec, true)
+            // Значения переменных программа не читает и в аргументы `claude` не передаёт:
+            // новая запись их потеряла бы.
+            if !registration.env_names.is_empty() {
+                return Err(by_hand(&format!(
+                    "sets environment variables ({}) that a new registration would lose",
+                    registration.env_names.join(", ")
+                )));
+            }
+            let mut ui = CaptureUi::default();
+            let done = claude::register(runner, &mut ui, scope, &spec, true)
+                .map_err(|err| format!("{err:#}"))?;
+            if !done {
+                return Err(ui
+                    .lines
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "not changed".into()));
+            }
         }
         registrations::Client::Codex => {
             let home = codex_home.ok_or("cannot determine $CODEX_HOME")?;
-            codex::register(&mut ui, home, &spec, true)
+            codex::repair(home, &spec).map_err(|err| format!("{err:#}"))?;
         }
     }
-    .map_err(|err| format!("{err:#}"))?;
-    if !done {
-        return Err(ui
-            .lines
-            .last()
-            .cloned()
-            .unwrap_or_else(|| "not changed".into()));
-    }
     Ok(format!(
-        "{} now runs `{}` as `{}`; restart the client to pick it up",
+        "{} now runs `{}` as `{name}`; restart the client to pick it up{removed}",
         registration.client.display_name(),
         spec.display(),
-        spec.name
     ))
 }
 
 #[cfg(test)]
 mod tests {
+    use mcp_kit::ProfileAccess;
     use mcp_kit::registrations::ServeInvocation;
+    use mcp_kit::settings::Limits;
     use rustore_api::auth::MemoryStore;
     use rustore_api::testing;
     use serde_json::json;
@@ -371,6 +391,7 @@ mod tests {
 
     use super::*;
     use crate::clients::TEST_EXE;
+    use crate::clients::claude::testing::FakeRunner;
 
     fn adapter<'a>(dir: &Path, keys: &'a MemoryStore) -> RuStoreAdapter<'a> {
         RuStoreAdapter {
@@ -382,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn shows_profiles_without_the_key_and_saves_access() {
+    fn shows_profiles_without_the_key_and_saves_settings() {
         let dir = tempfile::tempdir().unwrap();
         let keys = MemoryStore::new();
         keys.set("work", &testing::api_key()).unwrap();
@@ -392,6 +413,7 @@ mod tests {
             .upsert(
                 "work",
                 ProfileSettings {
+                    client: Some("codex".into()),
                     packages: vec!["com.example.app".into()],
                     allow_write: true,
                     ..ProfileSettings::default()
@@ -406,7 +428,7 @@ mod tests {
         let profiles = adapter.load_profiles().unwrap();
         assert_eq!(profiles.len(), 2);
         let work = profiles.iter().find(|p| p.name == "work").unwrap();
-        assert_eq!(work.access.level, mcp_kit::AccessLevel::Write);
+        assert_eq!(work.config.access.level, mcp_kit::AccessLevel::Write);
         let text = format!("{:?}", work.fields);
         assert!(text.contains("test***0001 (RSA 2048 bits)"), "{text}");
         assert!(text.contains("com.example.app"), "{text}");
@@ -420,18 +442,95 @@ mod tests {
         let empty = profiles.iter().find(|p| p.name == "empty").unwrap();
         assert!(format!("{:?}", empty.fields).contains("auth login --profile empty"));
 
-        let root = dir.path().join("files");
-        adapter
-            .save_access(
-                "work",
-                &ProfileAccess::new(mcp_kit::AccessLevel::Destructive, vec![root.clone()]),
-            )
-            .unwrap();
+        let config = ProfileConfig {
+            access: ProfileAccess::new(
+                mcp_kit::AccessLevel::Destructive,
+                vec![dir.path().join("files")],
+            ),
+            toolsets: vec!["reviews".into()],
+            dynamic_toolsets: true,
+            tools_file: vec![dir.path().join("my-tools.toml")],
+            limits: Limits {
+                timeout: Some(10),
+                max_response_bytes: Some(1000),
+                log_level: Some("info".into()),
+            },
+        };
+        adapter.save_config("work", &config).unwrap();
         let saved = adapter.repo.get("work").unwrap().unwrap();
-        assert!(saved.allow_write && saved.allow_destructive);
-        assert_eq!(saved.allow_path, vec![root]);
+        assert_eq!(saved.config(), config);
         // Остальные настройки профиля не тронуты.
         assert_eq!(saved.packages, ["com.example.app"]);
+        assert_eq!(saved.client.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn check_config_finds_what_stops_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = MemoryStore::new();
+        let adapter = adapter(dir.path(), &keys);
+        let spec = adapter.settings();
+        assert!(spec.dynamic_toolsets && spec.grants.is_empty());
+        assert_eq!(
+            spec.enabled_toolsets(&ProfileConfig::default()),
+            rustore_mcp_core::DEFAULT_TOOLSETS
+        );
+        assert!(spec.toolsets.iter().all(|t| !t.description.is_empty()));
+        let every = ProfileConfig {
+            toolsets: spec.toolsets.iter().map(|t| t.slug.clone()).collect(),
+            ..ProfileConfig::default()
+        };
+        adapter.check_config(&every).unwrap();
+        adapter.check_config(&ProfileConfig::default()).unwrap();
+
+        let error = |config: ProfileConfig| adapter.check_config(&config).unwrap_err();
+        let err = error(ProfileConfig {
+            toolsets: vec!["nope".into()],
+            ..ProfileConfig::default()
+        });
+        assert!(err.contains("unknown toolset `nope`"), "{err}");
+        let err = error(ProfileConfig {
+            limits: Limits {
+                log_level: Some("rustore_mcp=loud".into()),
+                ..Limits::default()
+            },
+            ..ProfileConfig::default()
+        });
+        assert!(err.contains("invalid `log_level`"), "{err}");
+        let err = error(ProfileConfig {
+            limits: Limits {
+                timeout: Some(0),
+                ..Limits::default()
+            },
+            ..ProfileConfig::default()
+        });
+        assert!(err.contains("`timeout`"), "{err}");
+        let missing = dir.path().join("missing");
+        let err = error(ProfileConfig {
+            access: ProfileAccess::new(mcp_kit::AccessLevel::Read, vec![missing.clone()]),
+            ..ProfileConfig::default()
+        });
+        assert!(err.contains("missing"), "{err}");
+        let err = error(ProfileConfig {
+            tools_file: vec![missing],
+            ..ProfileConfig::default()
+        });
+        assert!(err.contains("cannot read the custom tools file"), "{err}");
+
+        // Имена в файле профиля сверяются с `tools.toml` пользователя.
+        let sample = crate::cli::tools::tests::SAMPLE;
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let extra = dir.path().join("project.toml");
+        std::fs::write(&extra, sample).unwrap();
+        let config = ProfileConfig {
+            tools_file: vec![extra],
+            ..ProfileConfig::default()
+        };
+        adapter.check_config(&config).unwrap();
+        std::fs::write(config_dir.join("tools.toml"), sample).unwrap();
+        let err = error(config);
+        assert!(err.contains("defined more than once"), "{err}");
     }
 
     #[test]
@@ -524,6 +623,23 @@ mod tests {
         assert!(!text.contains("jwe-ui-test-token"), "{text}");
     }
 
+    #[test]
+    fn identity_matches_own_registrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = MemoryStore::new();
+        let adapter = adapter(dir.path(), &keys);
+        let found = registrations::codex_toml(
+            &format!(
+                "[mcp_servers.rustore]\ncommand = {TEST_EXE:?}\nargs = [\"serve\", \"--profile\", \"codex\", \"--allow-write\"]\n\n[mcp_servers.other]\ncommand = \"/usr/bin/node\"\nargs = []\n"
+            ),
+            &adapter.identity(),
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].serve.profile, "codex");
+        assert_eq!(found[0].serve.removed, ["--allow-write"]);
+    }
+
     fn registration(client: registrations::Client, scope: registrations::Scope) -> Registration {
         Registration {
             client,
@@ -536,58 +652,114 @@ mod tests {
             serve: ServeInvocation {
                 subcommand: Some("serve".into()),
                 profile: "work".into(),
-                toolsets: vec!["apps".into()],
-                dynamic_toolsets: Some(true),
+                removed: vec!["--allow-write".into(), "--toolsets apps".into()],
                 ..ServeInvocation::default()
             },
         }
     }
 
     #[test]
-    fn reregisters_codex_without_access_flags() {
+    fn reregisters_codex_with_the_profile_only() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("codex");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(
-            codex::config_path(&home),
+        let entry = |args: &[&str]| {
             format!(
-                "[mcp_servers.rustore-work]\ncommand = {TEST_EXE:?}\nargs = [\"serve\", \"--profile\", \"work\", \"--allow-write\", \"--allow-destructive\"]\n"
-            ),
-        )
-        .unwrap();
-        let reg = registration(registrations::Client::Codex, registrations::Scope::User);
-        let message = reregister(&reg, Path::new(TEST_EXE), Some(&home), None).unwrap();
+                "[mcp_servers.rustore-work]\ncommand = {TEST_EXE:?}\nargs = {args:?}  # ours\nenabled = false\ntool_timeout_sec = 30\n\n[mcp_servers.rustore-work.env]\nRUST_LOG = \"old-value\"\n"
+            )
+        };
+        let path = codex::config_path(&home);
+        let old = [
+            "serve",
+            "--profile",
+            "work",
+            "--allow-write",
+            "--toolsets",
+            "apps",
+        ];
+        std::fs::write(&path, entry(&old)).unwrap();
+        let mut runner = FakeRunner::default();
+        let mut reg = registration(registrations::Client::Codex, registrations::Scope::User);
+        reg.env_names = vec!["RUST_LOG".into()];
+        let message =
+            reregister(&mut runner, &reg, Path::new(TEST_EXE), Some(&home), None).unwrap();
         assert!(message.contains("Codex now runs"), "{message}");
-        let config = std::fs::read_to_string(codex::config_path(&home)).unwrap();
-        assert!(!config.contains("--allow"), "{config}");
         assert!(
-            config.contains(r#"args = ["serve", "--profile", "work", "--toolsets", "apps", "--dynamic-toolsets"]"#),
-            "{config}"
+            message.contains("Removed options: `--allow-write`, `--toolsets apps`"),
+            "{message}"
         );
+        assert!(message.contains("tab 2 (Settings)"), "{message}");
+        assert!(!message.contains("old-value"), "{message}");
+        // Остальное в записи осталось.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            entry(&["serve", "--profile", "work"])
+        );
+        assert!(runner.calls.is_empty());
+
+        reg.serve.removed.clear();
+        let message =
+            reregister(&mut runner, &reg, Path::new(TEST_EXE), Some(&home), None).unwrap();
+        assert!(!message.contains("Removed options"), "{message}");
     }
 
     #[test]
-    fn project_and_http_registrations_are_explained() {
+    fn reregisters_claude_code_with_the_profile_only() {
+        let here = Path::new(if cfg!(windows) { r"C:\here" } else { "/here" });
+        for (scope, name) in [
+            (registrations::Scope::User, "user"),
+            (registrations::Scope::Project(here.into()), "project"),
+        ] {
+            let reg = registration(registrations::Client::ClaudeCode, scope);
+            let mut runner = FakeRunner::default();
+            let message =
+                reregister(&mut runner, &reg, Path::new(TEST_EXE), None, Some(here)).unwrap();
+            assert!(message.contains("Claude Code now runs"), "{message}");
+            assert!(message.contains("tab 2 (Settings)"), "{message}");
+            assert_eq!(
+                runner.calls,
+                [[
+                    "mcp",
+                    "add",
+                    "--scope",
+                    name,
+                    "rustore-work",
+                    "--",
+                    TEST_EXE,
+                    "serve",
+                    "--profile",
+                    "work"
+                ]]
+            );
+        }
+    }
+
+    #[test]
+    fn other_registrations_are_changed_by_hand() {
         let (here, elsewhere) = if cfg!(windows) {
             (r"C:\here", r"C:\elsewhere")
         } else {
             ("/here", "/elsewhere")
         };
-        let reg = registration(
-            registrations::Client::ClaudeCode,
-            registrations::Scope::Project(PathBuf::from(elsewhere)),
-        );
-        let err = reregister(&reg, Path::new(TEST_EXE), None, Some(Path::new(here))).unwrap_err();
-        assert!(err.contains("--scope project"), "{err}");
-        let reg = registration(
-            registrations::Client::ClaudeCode,
-            registrations::Scope::Local(PathBuf::from(here)),
-        );
-        assert!(reregister(&reg, Path::new(TEST_EXE), None, Some(Path::new(here))).is_err());
-
-        let mut reg = registration(registrations::Client::Codex, registrations::Scope::User);
-        reg.serve.http = true;
-        let err = reregister(&reg, Path::new(TEST_EXE), None, None).unwrap_err();
-        assert!(err.contains("HTTP mode"), "{err}");
+        let claude = |scope| registration(registrations::Client::ClaudeCode, scope);
+        let mut with_env = claude(registrations::Scope::User);
+        with_env.env_names = vec!["RUST_LOG".into()];
+        for (reg, reason) in [
+            (
+                claude(registrations::Scope::Project(elsewhere.into())),
+                elsewhere,
+            ),
+            (claude(registrations::Scope::Local(here.into())), "local"),
+            (with_env, "(RUST_LOG)"),
+        ] {
+            let mut runner = FakeRunner::default();
+            let cwd = Some(Path::new(here));
+            let err = reregister(&mut runner, &reg, Path::new(TEST_EXE), None, cwd).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+            assert!(err.contains("serve --profile work`"), "{err}");
+            assert!(err.contains("Removed options: `--allow-write`"), "{err}");
+            assert!(err.contains("tab 2 (Settings)"), "{err}");
+            assert!(runner.calls.is_empty());
+        }
     }
 }

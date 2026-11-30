@@ -53,4 +53,4 @@ AuthKey_*
 rustore-key*.json
 *-rustore-key*.json
 /secrets/
-/tokens.toml
+/http.toml

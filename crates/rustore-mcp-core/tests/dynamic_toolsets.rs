@@ -249,7 +249,7 @@ async fn write_tools_appear_only_with_write_access() {
 }
 
 #[tokio::test]
-async fn toolsets_from_flags_are_enabled_at_start() {
+async fn chosen_toolsets_are_enabled_at_start() {
     let api = MockServer::start().await;
     let server = server_with(
         &api,
@@ -385,7 +385,7 @@ async fn custom_tools_are_registered_from_start() {
     expected.push("test_1".to_owned());
     expected.sort();
     assert_eq!(names(&server), expected);
-    // Выше уровня доступа — не зарегистрирован, вызов объясняет, какой флаг нужен.
+    // Выше уровня доступа — не зарегистрирован, вызов объясняет, какой доступ нужен.
     let result = server
         .call("draft_my_app", args(json!({"body": {"whatsNew": "x"}})))
         .await

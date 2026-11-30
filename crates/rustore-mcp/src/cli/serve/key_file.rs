@@ -1,4 +1,4 @@
-//! Ключ RuStore API из файла секрета (`serve --http --key-file`).
+//! Ключ RuStore API из файла секрета (поле `key_file` файла настроек HTTP-режима).
 //!
 //! Единственное исключение из правила «ключ только в системном хранилище»: в контейнере
 //! (Docker, Kubernetes) системного хранилища нет, и ключ приходит файлом секрета
@@ -9,10 +9,10 @@
 //! (так монтирует секреты Kubernetes): проверяется файл, на который она ведёт.
 //!
 //! Файл — JSON `{"keyId", "privateKey"}` или только приватный ключ; тогда keyId задаёт
-//! `--key-id`. Содержимое файла в ответы MCP не попадает; в тексте ошибки разбора — только
+//! поле `key_id`. Содержимое файла в ответы MCP не попадает; в тексте ошибки разбора — только
 //! причина без фрагментов ключа ([`rustore_api::key::KeyError`]).
 //!
-//! Так же, с теми же проверками прав, читается файл секрета push (`--push-file`): JSON
+//! Так же, с теми же проверками прав, читается файл секрета push (`push_file`): JSON
 //! `{"projectId", "serviceToken"}` ([`load_push`]).
 
 use std::io::Read;
@@ -52,7 +52,7 @@ fn read_secret_file(path: &Path, what: &str, limit: usize) -> anyhow::Result<Zer
 /// Предел файла секрета push: JSON с идентификатором проекта и сервисным токеном.
 const MAX_PUSH_FILE_BYTES: usize = 8 * 1024;
 
-/// Читает проект push и сервисный токен из файла секрета (`--push-file`).
+/// Читает проект push и сервисный токен из файла секрета (`push_file`).
 pub fn load_push(path: &Path) -> anyhow::Result<PushCredentials> {
     let text = read_secret_file(path, "push file", MAX_PUSH_FILE_BYTES)?;
     PushCredentials::from_stored(&text).map_err(|err| {
@@ -70,7 +70,7 @@ pub fn load(path: &Path, key_id: Option<&str>) -> anyhow::Result<ApiKey> {
     match ApiKey::parse_key_file(&text, key_id) {
         Ok(Some(key)) => Ok(key),
         Ok(None) => bail!(
-            "the key file {} holds only the private key: pass its key ID with --key-id",
+            "the key file {} holds only the private key: set its key ID in `key_id`",
             path.display()
         ),
         Err(err) => bail!(
@@ -103,7 +103,7 @@ fn check_permissions(path: &Path, what: &str, _metadata: &std::fs::Metadata) -> 
     bail!(
         "the {what} {} is supported only on Unix (Docker and Kubernetes secrets); store the \
          credentials in the system keychain with `rustore-mcp auth login` (or `auth push \
-         login`) and pass --profile instead",
+         login`) and use the profile instead",
         path.display()
     )
 }
@@ -145,13 +145,13 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(load(&link, None).is_ok());
 
-        // Только приватный ключ: keyId из флага.
+        // Только приватный ключ: keyId из поля `key_id`.
         let path = write(dir.path(), "bare", &testing::private_key_base64(), 0o600);
         let err = load(&path, None).unwrap_err().to_string();
-        assert!(err.contains("--key-id"), "{err}");
+        assert!(err.contains("`key_id`"), "{err}");
         assert_eq!(
-            load(&path, Some("flag-id")).unwrap().key_id().as_str(),
-            "flag-id"
+            load(&path, Some("field-id")).unwrap().key_id().as_str(),
+            "field-id"
         );
     }
 

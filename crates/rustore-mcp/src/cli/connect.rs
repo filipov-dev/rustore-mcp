@@ -2,27 +2,23 @@
 //!
 //! Сценарий: ключ RuStore API профиля (рабочий сохранённый можно оставить, иначе — новый из
 //! файла: `--key-file` или путь, который спросит терминал) → проверка получением токена и
-//! списка приложений → ключ в системное хранилище, настройки в `profiles.toml` (права —
-//! только если заданы флаги; на macOS повышение прав одобряется Touch ID или паролем) →
-//! запись сервера в конфигурацию клиента после подтверждения, без флагов доступа. Ключ не
-//! проходит через агента и не попадает ни в аргументы, ни в конфигурацию клиента: клиент
-//! получает только команду `rustore-mcp serve --profile <профиль> ...`.
+//! списка приложений → ключ в системное хранилище, клиент и имена пакетов в
+//! `profiles.toml` (новый профиль — только чтение; настройки существующего не меняются) →
+//! запись сервера в конфигурацию клиента после подтверждения. Права и остальные настройки
+//! меняет только `rustore-mcp ui`, поэтому одобрения `connect` не просит. Ключ не проходит
+//! через агента и не попадает ни в аргументы, ни в конфигурацию клиента: клиент получает
+//! только команду `rustore-mcp serve --profile <профиль>`.
 
 use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::Args;
-use mcp_kit::approval::{self, ApprovalStore, Presence};
-use mcp_kit::{AccessLevel, ProfileAccess};
 use rustore_api::auth::{AuthError, KeyStore, KeyringStore};
-use rustore_mcp_core::normalize_toolsets;
 
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
-use crate::clients::{ClientKind, EXE_STEM, Scope, ServerSpec, codex, default_server_name};
+use crate::clients::{ClientKind, Scope, ServerSpec, codex, default_server_name};
 use crate::login::{KeySource, offer_to_delete_key_file, store_new_key};
-use crate::profiles::{
-    DEFAULT_PROFILE, ProfileRepo, ProfileSettings, validate_package_name, validate_profile_name,
-};
+use crate::profiles::{DEFAULT_PROFILE, ProfileRepo, validate_package_name, validate_profile_name};
 use crate::ui::{TerminalUi, Ui};
 use crate::verify::{ApiVerifier, KeyVerifier};
 
@@ -34,14 +30,20 @@ to a file. connect reads the key from --key-file (or asks for the path in a term
 by getting a token and listing the apps, and stores it only in the system keychain under the \
 profile name. If the profile already has a working key, connect offers to keep it.
 
-The client config gets only the command `rustore-mcp serve --profile <profile> ...` without \
-access flags; never the key or tokens. The access is a setting of the profile: --allow-write \
-and --allow-destructive change it (without them the profile keeps its access, read-only for a \
-new profile), and `rustore-mcp ui` changes it later. On macOS, raising the access asks for \
-Touch ID or the macOS password; access that is not approved does not take effect. The server name in the client is rustore for the default \
-profile and rustore-<profile> for others; it may not be longer than 17 characters, so that the \
-full tool names (mcp__<server>__<tool>) fit the 64-character limit of the clients. Use a \
-separate profile for every company key.")]
+The client config gets only the command `rustore-mcp serve --profile <profile>`; never the key, \
+tokens or settings. The settings are in the profile: the access, the extra directories, \
+toolsets, custom tools and limits are changed only with `rustore-mcp ui`. A new profile is \
+read-only. connect does not change the settings of an existing profile.
+
+If the client already has an entry with this name: an entry that runs rustore-mcp (for example, \
+with flags of earlier versions) gets the new command; Codex keeps the rest of the entry, and \
+Claude Code replaces the whole entry. An entry of another server is replaced only after an \
+explicit answer in a terminal.
+
+The server name in the client is rustore for the default profile and rustore-<profile> for \
+others; it may not be longer than 17 characters, so that the full tool names \
+(mcp__<server>__<tool>) fit the 64-character limit of the clients. Use a separate profile for \
+every company key.")]
 pub struct ConnectArgs {
     /// MCP client to register the server in.
     #[arg(value_enum)]
@@ -56,22 +58,6 @@ pub struct ConnectArgs {
     /// Where to register the server in the client. Codex supports only `user`.
     #[arg(long, value_enum, default_value_t = Scope::User)]
     pub scope: Scope,
-    /// Set the access of the profile to write: tools that create or modify data in RuStore.
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Set the access of the profile to destructive: also tools that delete data, publish to
-    /// users or affect money (implies --allow-write).
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Comma-separated toolsets to enable (passed to `serve --toolsets`). Default: the
-    /// default set of `serve`.
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Start with only the search, request and toolset tools; the agent loads toolsets on
-    /// demand (passed to `serve --dynamic-toolsets`). Needs a client that reloads the tool
-    /// list when notified.
-    #[arg(long)]
-    pub dynamic_toolsets: bool,
     /// File with the RuStore API key: JSON with keyId and privateKey, or only the private
     /// key (then pass --key-id or answer the question).
     #[arg(long, value_name = "PATH")]
@@ -103,10 +89,7 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
     } else {
         Some(ApiVerifier::new()?)
     };
-    let approvals = approval::platform_store(EXE_STEM);
-    let presence = approval::platform_presence();
     let mut env = ConnectEnv {
-        approval: approvals.as_deref().zip(presence.as_deref()),
         store: &KeyringStore,
         repo: &ProfileRepo::open_default()?,
         verifier: verifier.as_ref(),
@@ -120,8 +103,6 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
 
 /// Зависимости `connect`; в тестах подменяются хранилищем в памяти и временными каталогами.
 pub struct ConnectEnv<'a, V> {
-    /// Одобрение прав (macOS); `None` — платформа без одобрения.
-    pub approval: Option<(&'a dyn ApprovalStore, &'a dyn Presence)>,
     pub store: &'a dyn KeyStore,
     pub repo: &'a ProfileRepo,
     /// Проверка ключа; `None` — `--no-verify`.
@@ -141,26 +122,15 @@ pub async fn connect<V: KeyVerifier>(
     validate_profile_name(profile)?;
 
     // Всё, что можно проверить без вопросов, — до первого вопроса пользователю.
-    let toolsets = normalize_toolsets(&args.toolsets).map_err(|err| anyhow::anyhow!(err))?;
     for package in &args.packages {
         validate_package_name(package)?;
     }
-    let mut settings = env.repo.get(profile)?.unwrap_or_default();
-    let requested_level = AccessLevel::requested_by_flags(args.allow_write, args.allow_destructive);
+    env.repo.settings(profile)?;
     let name = args
         .name
         .clone()
         .unwrap_or_else(|| default_server_name(profile));
-    let spec = ServerSpec::new(
-        &name,
-        &env.exe,
-        profile,
-        &ProfileSettings {
-            toolsets: toolsets.clone(),
-            dynamic_toolsets: args.dynamic_toolsets,
-            ..Default::default()
-        },
-    )?;
+    let spec = ServerSpec::new(&name, &env.exe, profile)?;
     match client {
         ClientKind::ClaudeCode => claude::ensure_available(env.runner)?,
         ClientKind::Codex => codex::ensure_scope(args.scope)?,
@@ -168,12 +138,9 @@ pub async fn connect<V: KeyVerifier>(
 
     let key_file = profile_key(env, args, profile).await?;
 
+    // Профиль читается перед самой записью: пока шли вопросы, его настройки могли изменить.
+    let mut settings = env.repo.settings(profile)?;
     settings.client = Some(client.name().to_owned());
-    if let Some(level) = requested_level {
-        change_access(env.ui, env.approval, profile, &mut settings, level);
-    }
-    settings.toolsets = toolsets;
-    settings.dynamic_toolsets = args.dynamic_toolsets;
     if !args.packages.is_empty() {
         settings.packages = args.packages.clone();
     }
@@ -204,39 +171,14 @@ pub async fn connect<V: KeyVerifier>(
             client.name()
         ));
     }
+    env.ui.say(&format!(
+        "The access (read-only for a new profile), directories, toolsets and the other settings \
+         of profile `{profile}` are changed with `rustore-mcp ui`."
+    ));
     if let Some(file) = &key_file {
         offer_to_delete_key_file(env.ui, file);
     }
     Ok(())
-}
-
-/// Меняет уровень доступа профиля (каталоги профиля остаются). На macOS повышение сначала
-/// одобряется владельцем; отказ не останавливает `connect`: профиль сохраняет прежние права.
-fn change_access(
-    ui: &mut dyn Ui,
-    approval: Option<(&dyn ApprovalStore, &dyn Presence)>,
-    profile: &str,
-    settings: &mut ProfileSettings,
-    level: AccessLevel,
-) {
-    let before = settings.access();
-    let access = ProfileAccess::new(level, before.allow_path.clone());
-    let what = format!("{EXE_STEM} profile \"{profile}\"");
-    match approval::save_access_with(approval, profile, &what, &access, |access| {
-        settings.set_access(access);
-        Ok(())
-    }) {
-        Ok(saved) if saved.prompted => ui.say(&format!(
-            "Access `{}` approved on this Mac.",
-            saved.access.summary()
-        )),
-        Ok(_) => {}
-        Err(err) => ui.say(&format!(
-            "The access was not changed: {err}. The profile keeps `{}` access; change it later \
-             with `rustore-mcp ui` (profile `{profile}`).",
-            before.summary()
-        )),
-    }
 }
 
 /// Ключ профиля: рабочий сохранённый можно оставить, иначе — новый из файла. Возвращает
@@ -309,15 +251,17 @@ async fn profile_key<V: KeyVerifier>(
 mod tests {
     use std::fs;
 
-    use mcp_kit::approval::testing::{FakePresence, MemoryStore as MemoryApprovals};
+    use mcp_kit::settings::{Limits, ProfileConfig};
+    use mcp_kit::{AccessLevel, ProfileAccess};
     use rustore_api::auth::MemoryStore;
     use rustore_api::{ApiKey, testing};
 
     use super::*;
     use crate::clients::TEST_EXE;
     use crate::clients::claude::testing::FakeRunner;
+    use crate::profiles::ProfileSettings;
     use crate::ui::testing::ScriptedUi;
-    use crate::verify::testing::FakeVerifier;
+    use crate::verify::testing::{EditingVerifier, FakeVerifier};
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -328,8 +272,6 @@ mod tests {
         runner: FakeRunner,
         ui: ScriptedUi,
         codex_home: PathBuf,
-        /// Одобрение прав, как на macOS; `None` — как на Linux и Windows.
-        approval: Option<(MemoryApprovals, FakePresence)>,
     }
 
     impl Fixture {
@@ -346,7 +288,6 @@ mod tests {
                 runner: FakeRunner::default(),
                 ui: ScriptedUi::default(),
                 codex_home: dir.path().join("codex"),
-                approval: None,
                 dir,
             }
         }
@@ -367,12 +308,7 @@ mod tests {
         }
 
         async fn connect(&mut self, args: &ConnectArgs) -> anyhow::Result<()> {
-            let approval = self
-                .approval
-                .as_ref()
-                .map(|(store, presence)| (store as &dyn ApprovalStore, presence as &dyn Presence));
             let mut env = ConnectEnv {
-                approval,
                 store: &self.store,
                 repo: &self.repo,
                 verifier: (!self.no_verify).then_some(&self.verifier),
@@ -395,10 +331,6 @@ mod tests {
             profile: DEFAULT_PROFILE.into(),
             name: None,
             scope: Scope::User,
-            allow_write: false,
-            allow_destructive: false,
-            toolsets: Vec::new(),
-            dynamic_toolsets: false,
             key_file: None,
             key_id: None,
             packages: Vec::new(),
@@ -412,10 +344,6 @@ mod tests {
         format!("args = {args:?}")
     }
 
-    fn first_toolset() -> &'static str {
-        rustore_api::spec::toolsets()[0].slug
-    }
-
     #[tokio::test]
     async fn first_codex_run_stores_key_profile_and_config() {
         let mut fx = Fixture::new();
@@ -423,9 +351,6 @@ mod tests {
         fx.answers(&["y"]);
         let mut args = args(ClientKind::Codex);
         args.key_file = Some(file.clone());
-        args.allow_write = true;
-        args.toolsets = vec![first_toolset().into(), " ".into(), first_toolset().into()];
-        args.dynamic_toolsets = true;
         args.packages = vec!["com.example.app".into()];
 
         fx.connect(&args).await.unwrap();
@@ -434,25 +359,20 @@ mod tests {
             fx.store.get("default").unwrap().key_id().as_str(),
             testing::TEST_KEY_ID
         );
-        let settings = fx.repo.get("default").unwrap().unwrap();
-        assert_eq!(settings.client.as_deref(), Some("codex"));
-        assert!(settings.allow_write);
-        assert!(!settings.allow_destructive);
-        assert_eq!(settings.toolsets, [first_toolset()]);
-        assert!(settings.dynamic_toolsets);
-        assert_eq!(settings.packages, ["com.example.app"]);
+        // Новый профиль — только чтение, наборы по умолчанию.
+        assert_eq!(
+            fx.repo.get("default").unwrap().unwrap(),
+            ProfileSettings {
+                client: Some("codex".into()),
+                packages: vec!["com.example.app".into()],
+                ..ProfileSettings::default()
+            }
+        );
 
         let config = fx.codex_config().unwrap();
         assert!(config.contains("[mcp_servers.rustore]"), "{config}");
         assert!(
-            config.contains(&toml_args(&[
-                "serve",
-                "--profile",
-                "default",
-                "--toolsets",
-                first_toolset(),
-                "--dynamic-toolsets"
-            ])),
+            config.contains(&toml_args(&["serve", "--profile", "default"])),
             "{config}"
         );
         // Ключ не выводится и не попадает ни в конфиг клиента, ни в профили.
@@ -467,6 +387,7 @@ mod tests {
             assert!(!text.contains(&private[..64]), "{text}");
         }
         assert!(output.contains("Key is valid"), "{output}");
+        assert!(output.contains("`rustore-mcp ui`"), "{output}");
         // Без терминала файл ключа не трогается.
         assert!(file.exists());
         assert!(fx.runner.calls.is_empty());
@@ -529,82 +450,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn access_flags_change_the_profile_not_the_registration() {
-        let cases = [(false, false), (true, false), (false, true), (true, true)];
-        for (write, destructive) in cases {
+    async fn keeps_the_settings_of_an_existing_profile() {
+        let mut settings = ProfileSettings {
+            client: Some("claude-code".into()),
+            packages: vec!["com.example.app".into()],
+            ..ProfileSettings::default()
+        };
+        settings.set_config(&ProfileConfig {
+            access: ProfileAccess::new(AccessLevel::Destructive, vec!["/srv/apk".into()]),
+            toolsets: vec!["push".into()],
+            dynamic_toolsets: true,
+            tools_file: vec!["/srv/tools.toml".into()],
+            limits: Limits {
+                timeout: Some(30),
+                max_response_bytes: Some(4096),
+                log_level: Some("info".into()),
+            },
+        });
+        for client in [ClientKind::Codex, ClientKind::ClaudeCode] {
             let mut fx = Fixture::new();
             fx.store.set("default", &testing::api_key()).unwrap();
-            let mut args = args(ClientKind::Codex);
-            args.allow_write = write;
-            args.allow_destructive = destructive;
+            fx.repo.upsert("default", settings.clone()).unwrap();
+            let mut args = args(client);
             args.yes = true;
             fx.connect(&args).await.unwrap();
 
-            let settings = fx.repo.get("default").unwrap().unwrap();
-            assert_eq!(settings.allow_write, write || destructive);
-            assert_eq!(settings.allow_destructive, destructive);
-
-            let config = fx.codex_config().unwrap();
-            assert!(
-                config.contains(&toml_args(&["serve", "--profile", "default"])),
-                "{config}"
-            );
+            let saved = fx.repo.get("default").unwrap().unwrap();
+            let expected = ProfileSettings {
+                client: Some(client.name().into()),
+                ..settings.clone()
+            };
+            assert_eq!(saved, expected);
+            // Настройки профиля в регистрацию не попадают.
+            if client == ClientKind::Codex {
+                let config = fx.codex_config().unwrap();
+                assert!(
+                    config.contains(&toml_args(&["serve", "--profile", "default"])),
+                    "{config}"
+                );
+            } else {
+                let add = &fx.runner.calls[1];
+                assert!(add.ends_with(&["serve", "--profile", "default"].map(String::from)));
+            }
         }
-
-        // Без флагов права профиля не меняются.
-        let mut fx = Fixture::new();
-        fx.store.set("default", &testing::api_key()).unwrap();
-        fx.repo
-            .upsert(
-                "default",
-                ProfileSettings {
-                    allow_write: true,
-                    ..ProfileSettings::default()
-                },
-            )
-            .unwrap();
-        let mut args = args(ClientKind::Codex);
-        args.yes = true;
-        fx.connect(&args).await.unwrap();
-        assert!(fx.repo.get("default").unwrap().unwrap().allow_write);
     }
 
     #[tokio::test]
-    async fn raising_access_needs_approval_on_macos() {
+    async fn settings_changed_during_the_questions_are_kept() {
         let mut fx = Fixture::new();
+        let wide = ProfileSettings {
+            allow_write: true,
+            allow_destructive: true,
+            ..ProfileSettings::default()
+        };
+        fx.repo.upsert("default", wide).unwrap();
         fx.store.set("default", &testing::api_key()).unwrap();
-        fx.approval = Some((MemoryApprovals::default(), FakePresence::new(false)));
+        let narrowed = ProfileSettings {
+            timeout: Some(30),
+            ..ProfileSettings::default()
+        };
+        let mut env = ConnectEnv {
+            store: &fx.store,
+            repo: &fx.repo,
+            verifier: Some(&EditingVerifier {
+                repo: &fx.repo,
+                profile: "default",
+                settings: narrowed.clone(),
+            }),
+            runner: &mut fx.runner,
+            ui: &mut fx.ui,
+            exe: PathBuf::from(TEST_EXE),
+            codex_home: fx.codex_home.clone(),
+        };
         let mut args = args(ClientKind::Codex);
-        args.allow_destructive = true;
         args.yes = true;
-        fx.connect(&args).await.unwrap();
-        // Отказ: права прежние, но профиль и регистрация сохранены.
-        let settings = fx.repo.get("default").unwrap().unwrap();
-        assert!(!settings.allow_write && !settings.allow_destructive);
-        let text = fx.ui.text();
-        assert!(text.contains("The access was not changed"), "{text}");
-        assert!(
-            text.contains("`rustore-mcp ui` (profile `default`)"),
-            "{text}"
-        );
-        assert!(fx.codex_config().is_some());
-
-        fx.approval = Some((MemoryApprovals::default(), FakePresence::new(true)));
-        fx.ui = ScriptedUi::default();
-        fx.connect(&args).await.unwrap();
-        let settings = fx.repo.get("default").unwrap().unwrap();
-        assert!(settings.allow_destructive);
-        let (approvals, presence) = fx.approval.as_ref().unwrap();
-        assert_eq!(presence.asked.get(), 1);
-        assert_eq!(
-            approvals.load("default").unwrap().unwrap().level,
-            AccessLevel::Destructive
-        );
-        assert!(
-            fx.ui.text().contains("approved on this Mac"),
-            "{}",
-            fx.ui.text()
-        );
+        connect(&mut env, &args).await.unwrap();
+        let expected = ProfileSettings {
+            client: Some("codex".into()),
+            ..narrowed
+        };
+        assert_eq!(fx.repo.get("default").unwrap(), Some(expected));
     }
 
     #[tokio::test]
@@ -695,9 +620,6 @@ mod tests {
         let mut codex_project = args(ClientKind::Codex);
         codex_project.scope = Scope::Project;
         cases.push((codex_project, "--scope user"));
-        let mut toolset = args(ClientKind::Codex);
-        toolset.toolsets = vec!["nope".into()];
-        cases.push((toolset, "unknown toolset `nope`"));
         let mut profile = args(ClientKind::Codex);
         profile.profile = "--evil".into();
         cases.push((profile, "invalid profile name"));
