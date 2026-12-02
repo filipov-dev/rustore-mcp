@@ -7,7 +7,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use clap::ValueEnum;
-use mcp_kit::registrations::serve_args;
+use mcp_kit::registrations::{ServerIdentity, serve_args};
 
 use crate::profiles::DEFAULT_PROFILE;
 
@@ -29,6 +29,14 @@ pub const PROFILE_SERVER_PREFIX: &str = "rustore-";
 /// Имя исполняемого файла `rustore-mcp` без расширения: по нему узнаём свои записи в
 /// конфигурации клиентов.
 pub const EXE_STEM: &str = "rustore-mcp";
+
+/// Как найти свои записи в конфигурации клиентов (`connect` и `ui`). Профиль `serve` из
+/// переменной окружения не берётся, поэтому её имя пустое и ни с чем не совпадает.
+pub const IDENTITY: ServerIdentity<'static> = ServerIdentity {
+    exe_stem: EXE_STEM,
+    default_profile: DEFAULT_PROFILE,
+    profile_env: "",
+};
 
 /// Предел длины полного имени инструмента у клиентов (`mcp__<сервер>__<инструмент>`):
 /// имя инструмента в API модели — не длиннее 64 символов.
@@ -98,8 +106,7 @@ pub fn default_server_name(profile: &str) -> String {
 
 /// Проверяет имя сервера в конфигурации клиента. Оно становится ключом TOML Codex и
 /// аргументом `claude mcp add`, поэтому допускаются только `[A-Za-z0-9_-]`, без `-` в
-/// начале. Длина — не больше [`MAX_SERVER_NAME_LEN`]: иначе полные имена самых длинных
-/// инструментов (`mcp__<сервер>__<инструмент>`) не уложатся в предел клиентов.
+/// начале.
 pub fn validate_server_name(name: &str) -> anyhow::Result<()> {
     let valid_chars = name
         .chars()
@@ -110,6 +117,15 @@ pub fn validate_server_name(name: &str) -> anyhow::Result<()> {
              starting with `-`; choose one with --name"
         );
     }
+    Ok(())
+}
+
+/// Проверяет имя новой записи, которое выбирают в `connect`. Кроме символов, проверяется
+/// длина — не больше [`MAX_SERVER_NAME_LEN`]: иначе полные имена самых длинных инструментов
+/// (`mcp__<сервер>__<инструмент>`) не уложатся в предел клиентов. У готовой записи имя не
+/// меняется, поэтому её исправление в `ui` длину не проверяет.
+pub fn validate_new_server_name(name: &str) -> anyhow::Result<()> {
+    validate_server_name(name)?;
     if name.len() > MAX_SERVER_NAME_LEN {
         bail!(
             "server name `{name}` is longer than {MAX_SERVER_NAME_LEN} characters: clients name \
@@ -133,8 +149,8 @@ pub struct ServerSpec {
 }
 
 impl ServerSpec {
-    /// `exe` — абсолютный путь к бинарнику. Путь не канонизируется: при установке через
-    /// Homebrew symlink в `bin/` переживает обновление версии, а путь в `Cellar` — нет.
+    /// `exe` — абсолютный путь к бинарнику, который переживает обновление
+    /// ([`mcp_kit::exe::registration_path`]). Здесь он не меняется.
     pub fn new(name: &str, exe: &Path, profile: &str) -> anyhow::Result<Self> {
         validate_server_name(name)?;
         if !exe.is_absolute() {
@@ -219,13 +235,17 @@ mod tests {
     fn server_spec_requires_absolute_path_and_valid_name() {
         assert!(ServerSpec::new("rustore", Path::new("rustore-mcp"), "x").is_err());
         let exe = PathBuf::from(TEST_EXE);
-        for bad in ["", "-x", "a b", "a.b", "a/b", "рустор", &"x".repeat(18)] {
+        for bad in ["", "-x", "a b", "a.b", "a/b", "рустор"] {
             assert!(ServerSpec::new(bad, &exe, "x").is_err(), "{bad}");
+            assert!(validate_new_server_name(bad).is_err(), "{bad}");
         }
         for good in ["rustore", "rustore_2", "rustore-codex", &"x".repeat(17)] {
-            validate_server_name(good).unwrap();
+            validate_new_server_name(good).unwrap();
         }
-        let err = validate_server_name("rustore-claude-code").unwrap_err();
+        // Предел длины — только для новых имён.
+        let long = "rustore-claude-code";
+        ServerSpec::new(long, &exe, "x").unwrap();
+        let err = validate_new_server_name(long).unwrap_err();
         assert!(err.to_string().contains("--name"), "{err}");
     }
 

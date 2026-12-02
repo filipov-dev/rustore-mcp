@@ -100,10 +100,11 @@ and a health check at /health. Fields of the file: listen, allowed_hosts, allowe
 max_request_bytes (default 1048576), access (read, write or destructive; default read), \
 toolsets, tools_file, timeout, max_response_bytes, log_level, profile, key_file, key_id, \
 push_file and [[tokens]]. The RuStore API key stays on the server: it comes from `profile` \
-(default `default`) or, in a container, from the secret file `key_file` (Unix only, mode 0600 \
-or 0400, for Docker and Kubernetes secrets; set `key_id` when the file holds only the private \
+(default `default`) or, in a container or a systemd service, from the secret file `key_file` \
+(Unix only, mode 0600 or 0400; on Linux also a file of root or this user that an ACL opens only \
+to this user, as systemd LoadCredential= does; set `key_id` when the file holds only the private \
 key). Push credentials come from the secret file `push_file` (JSON {\"projectId\": ..., \
-\"serviceToken\": ...}), otherwise from the profile; with `key_file` only from `push_file`. \
+\"serviceToken\": ...}, the same permissions), otherwise from the profile; with `key_file` only from `push_file`. \
 With any credentials of a profile, the access of the file must also be allowed for the profile \
 and, on macOS, approved. Clients send only their access token in \
 `Authorization: Bearer <access token>`; every [[tokens]] entry has name, sha256 (the SHA-256 of \

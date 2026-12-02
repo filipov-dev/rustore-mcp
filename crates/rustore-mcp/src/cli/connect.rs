@@ -13,10 +13,13 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::Args;
+use mcp_kit::registrations::ConfigPaths;
 use rustore_api::auth::{AuthError, KeyStore, KeyringStore};
 
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
-use crate::clients::{ClientKind, Scope, ServerSpec, codex, default_server_name};
+use crate::clients::{
+    ClientKind, Scope, ServerSpec, codex, default_server_name, validate_new_server_name,
+};
 use crate::login::{KeySource, offer_to_delete_key_file, store_new_key};
 use crate::profiles::{DEFAULT_PROFILE, ProfileRepo, validate_package_name, validate_profile_name};
 use crate::ui::{TerminalUi, Ui};
@@ -36,9 +39,11 @@ toolsets, custom tools and limits are changed only with `rustore-mcp ui`. A new 
 read-only. connect does not change the settings of an existing profile.
 
 If the client already has an entry with this name: an entry that runs rustore-mcp (for example, \
-with flags of earlier versions) gets the new command; Codex keeps the rest of the entry, and \
-Claude Code replaces the whole entry. An entry of another server is replaced only after an \
-explicit answer in a terminal.
+with flags of earlier versions) gets the new command. Codex keeps the rest of the entry. Claude \
+Code can only replace the whole entry, so connect first reads the entry: if it already has this \
+command, it stays as it is; if it sets environment variables, connect changes nothing (even with \
+--yes) and says what to do. An entry of another server is replaced only after an explicit answer \
+in a terminal.
 
 The server name in the client is rustore for the default profile and rustore-<profile> for \
 others; it may not be longer than 17 characters, so that the full tool names \
@@ -79,7 +84,8 @@ pub struct ConnectArgs {
 }
 
 pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
-    let exe = std::env::current_exe().context("cannot determine the path of rustore-mcp")?;
+    let exe =
+        mcp_kit::exe::registration_path().context("cannot determine the path of rustore-mcp")?;
     let codex_home = match args.client {
         ClientKind::Codex => codex::default_codex_home()?,
         ClientKind::ClaudeCode => PathBuf::new(),
@@ -96,6 +102,7 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
         runner: &mut SystemRunner,
         ui: &mut TerminalUi,
         exe,
+        paths: ConfigPaths::discover(std::env::current_dir().ok().as_deref()),
         codex_home,
     };
     connect(&mut env, &args).await
@@ -110,6 +117,8 @@ pub struct ConnectEnv<'a, V> {
     pub runner: &'a mut dyn CommandRunner,
     pub ui: &'a mut dyn Ui,
     pub exe: PathBuf,
+    /// Файлы, в которых ищется готовая запись Claude Code.
+    pub paths: ConfigPaths,
     pub codex_home: PathBuf,
 }
 
@@ -130,10 +139,17 @@ pub async fn connect<V: KeyVerifier>(
         .name
         .clone()
         .unwrap_or_else(|| default_server_name(profile));
+    validate_new_server_name(&name)?;
     let spec = ServerSpec::new(&name, &env.exe, profile)?;
-    match client {
-        ClientKind::ClaudeCode => claude::ensure_available(env.runner)?,
-        ClientKind::Codex => codex::ensure_scope(args.scope)?,
+    let up_to_date = match client {
+        ClientKind::ClaudeCode => claude::is_up_to_date(&env.paths, args.scope, &spec)?,
+        ClientKind::Codex => {
+            codex::ensure_scope(args.scope)?;
+            false
+        }
+    };
+    if client == ClientKind::ClaudeCode && !up_to_date {
+        claude::ensure_available(env.runner)?;
     }
 
     let key_file = profile_key(env, args, profile).await?;
@@ -151,6 +167,10 @@ pub async fn connect<V: KeyVerifier>(
     ));
 
     let registered = match client {
+        ClientKind::ClaudeCode if up_to_date => {
+            env.ui.say("Claude Code config already up to date.");
+            true
+        }
         ClientKind::ClaudeCode => {
             claude::register(env.runner, env.ui, args.scope, &spec, args.yes)?
         }
@@ -271,6 +291,7 @@ mod tests {
         no_verify: bool,
         runner: FakeRunner,
         ui: ScriptedUi,
+        paths: ConfigPaths,
         codex_home: PathBuf,
     }
 
@@ -287,6 +308,11 @@ mod tests {
                 no_verify: false,
                 runner: FakeRunner::default(),
                 ui: ScriptedUi::default(),
+                paths: ConfigPaths {
+                    claude_json: Some(dir.path().join(".claude.json")),
+                    project_mcp_json: Some(dir.path().join(".mcp.json")),
+                    codex_config: None,
+                },
                 codex_home: dir.path().join("codex"),
                 dir,
             }
@@ -315,9 +341,23 @@ mod tests {
                 runner: &mut self.runner,
                 ui: &mut self.ui,
                 exe: PathBuf::from(TEST_EXE),
+                paths: self.paths.clone(),
                 codex_home: self.codex_home.clone(),
             };
             connect(&mut env, args).await
+        }
+
+        /// Записывает запись `rustore` в конфигурацию Claude Code (`.claude.json` или
+        /// `.mcp.json`).
+        fn claude_entry(&self, scope: Scope, command: &str, env: serde_json::Value) {
+            let path = match scope {
+                Scope::User => &self.paths.claude_json,
+                Scope::Project => &self.paths.project_mcp_json,
+            };
+            let config = serde_json::json!({"mcpServers": {"rustore": {
+                "command": command, "args": ["serve", "--profile", "default"], "env": env
+            }}});
+            fs::write(path.as_ref().unwrap(), config.to_string()).unwrap();
         }
 
         fn codex_config(&self) -> Option<String> {
@@ -520,6 +560,7 @@ mod tests {
             runner: &mut fx.runner,
             ui: &mut fx.ui,
             exe: PathBuf::from(TEST_EXE),
+            paths: fx.paths.clone(),
             codex_home: fx.codex_home.clone(),
         };
         let mut args = args(ClientKind::Codex);
@@ -597,6 +638,117 @@ mod tests {
         let settings = fx.repo.get("default").unwrap().unwrap();
         assert_eq!(settings.client.as_deref(), Some("claude-code"));
         assert!(fx.codex_config().is_none());
+    }
+
+    #[tokio::test]
+    async fn claude_entry_with_environment_is_not_replaced() {
+        for (scope, yes) in [
+            (Scope::User, false),
+            (Scope::User, true),
+            (Scope::Project, true),
+        ] {
+            let mut fx = Fixture::new();
+            let env = serde_json::json!({"HTTPS_PROXY": "s3cr3t", "RUST_LOG": "s3cr3t"});
+            fx.claude_entry(scope, "/old/rustore-mcp", env);
+            let mut args = args(ClientKind::ClaudeCode);
+            args.key_file = Some(fx.key_file());
+            args.scope = scope;
+            args.yes = yes;
+            let err = format!("{:#}", fx.connect(&args).await.unwrap_err());
+            let spec = ServerSpec::new("rustore", TEST_EXE.as_ref(), "default").unwrap();
+            for expected in [
+                "`rustore`",
+                "(HTTPS_PROXY, RUST_LOG)",
+                &format!("`{}`", spec.display()),
+                &format!("`claude mcp remove --scope {} rustore`", scope.as_str()),
+            ] {
+                assert!(err.contains(expected), "{expected}\n{err}");
+            }
+            assert!(!err.contains("s3cr3t"), "{err}");
+            // Ни ключ, ни профиль, ни Claude Code не тронуты.
+            assert!(fx.runner.calls.is_empty());
+            assert!(fx.ui.output.is_empty() && fx.ui.questions.is_empty());
+            assert!(!fx.store.contains("default").unwrap());
+            assert_eq!(fx.repo.get("default").unwrap(), None);
+        }
+
+        // Запись другой области и чужая запись не мешают: их `connect` не заменяет сам.
+        for (scope, command) in [
+            (Scope::Project, "/old/rustore-mcp"),
+            (Scope::User, "/bin/other"),
+        ] {
+            let mut fx = Fixture::new();
+            fx.claude_entry(scope, command, serde_json::json!({"TOKEN": "s3cr3t"}));
+            fx.store.set("default", &testing::api_key()).unwrap();
+            let mut args = args(ClientKind::ClaudeCode);
+            args.yes = true;
+            fx.connect(&args).await.unwrap();
+            assert_eq!(fx.runner.calls.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_entry_with_the_same_command_stays() {
+        let mut fx = Fixture::new();
+        fx.claude_entry(
+            Scope::User,
+            TEST_EXE,
+            serde_json::json!({"RUST_LOG": "info"}),
+        );
+        fx.store.set("default", &testing::api_key()).unwrap();
+        let mut args = args(ClientKind::ClaudeCode);
+        args.yes = true;
+        fx.connect(&args).await.unwrap();
+        assert!(fx.runner.calls.is_empty());
+        let text = fx.ui.text();
+        assert!(text.contains("already up to date"), "{text}");
+        assert!(fx.repo.get("default").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn claude_entry_without_environment_is_replaced() {
+        let mut fx = Fixture::new();
+        fx.claude_entry(Scope::User, "/old/rustore-mcp", serde_json::json!({}));
+        fx.store.set("default", &testing::api_key()).unwrap();
+        fx.runner.results = [
+            claude::CommandOutput {
+                success: true,
+                ..Default::default()
+            },
+            claude::testing::exists(),
+            claude::testing::get_output("/old/rustore-mcp"),
+        ]
+        .into();
+        let mut args = args(ClientKind::ClaudeCode);
+        args.yes = true;
+        fx.connect(&args).await.unwrap();
+        let spec = ServerSpec::new("rustore", TEST_EXE.as_ref(), "default").unwrap();
+        assert_eq!(
+            fx.runner.calls[1..],
+            [
+                claude::add_args(Scope::User, &spec),
+                claude::get_args("rustore"),
+                claude::remove_args(Scope::User, "rustore"),
+                claude::add_args(Scope::User, &spec),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_claude_config_stops_connect() {
+        let mut fx = Fixture::new();
+        fs::write(fx.paths.claude_json.as_ref().unwrap(), "{broken").unwrap();
+        let mut args = args(ClientKind::ClaudeCode);
+        args.yes = true;
+        let err = fx.connect(&args).await.unwrap_err().to_string();
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert!(fx.runner.calls.is_empty());
+
+        // Файл другой области не мешает.
+        fx.store.set("default", &testing::api_key()).unwrap();
+        args.scope = Scope::Project;
+        fx.connect(&args).await.unwrap();
+        assert_eq!(fx.runner.calls.len(), 2);
     }
 
     #[tokio::test]

@@ -27,16 +27,12 @@ use serde_json::Value;
 
 use crate::cli::serve::{Preview, ServeSettings, Setup};
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
-use crate::clients::{EXE_STEM, Scope, ServerSpec, codex};
-use crate::profiles::{DEFAULT_PROFILE, ProfileRepo, ProfileSettings};
+use crate::clients::{EXE_STEM, IDENTITY, Scope, ServerSpec, codex};
+use crate::profiles::{ProfileRepo, ProfileSettings};
 use crate::ui::CaptureUi;
 
 /// Инструмент проверки прав ключа (см. `rustore_mcp_core::auth_check`).
 const AUTH_CHECK_TOOL: &str = "auth_check";
-
-/// Профиль `serve` из переменной окружения не берётся: у `rustore-mcp` такой переменной
-/// нет, поэтому имя пустое и в записях клиентов никогда не совпадает.
-const NO_PROFILE_ENV: &str = "";
 
 const UI_HELP: &str = "\
 Tabs: 1 Profile (the state of the RuStore API key and the push credentials: the masked key ID, \
@@ -64,7 +60,7 @@ pub async fn run(_args: UiArgs) -> anyhow::Result<()> {
     let adapter = RuStoreAdapter {
         repo: ProfileRepo::open_default()?,
         keys: &KeyringStore,
-        exe: std::env::current_exe()
+        exe: mcp_kit::exe::registration_path()
             .map_err(|err| anyhow!("cannot determine the path of rustore-mcp: {err}"))?,
         codex_home: codex::default_codex_home().ok(),
     };
@@ -137,11 +133,7 @@ impl ServiceAdapter for RuStoreAdapter<'_> {
     }
 
     fn identity(&self) -> ServerIdentity<'_> {
-        ServerIdentity {
-            exe_stem: EXE_STEM,
-            default_profile: DEFAULT_PROFILE,
-            profile_env: NO_PROFILE_ENV,
-        }
+        IDENTITY
     }
 
     fn load_profiles(&self) -> Result<Vec<ProfileView>, String> {
@@ -731,6 +723,55 @@ mod tests {
                     "work"
                 ]]
             );
+        }
+    }
+
+    /// Имя готовой записи может быть длиннее предела для новых имён.
+    #[test]
+    fn reregisters_entries_with_long_names() {
+        let name = "rustore-claude-code";
+        assert!(crate::clients::validate_new_server_name(name).is_err());
+        let reg = |client| Registration {
+            name: name.into(),
+            ..registration(client, registrations::Scope::User)
+        };
+
+        let mut runner = FakeRunner::default();
+        let claude = reg(registrations::Client::ClaudeCode);
+        reregister(&mut runner, &claude, Path::new(TEST_EXE), None, None).unwrap();
+        assert_eq!(runner.calls.len(), 1);
+        assert_eq!(runner.calls[0][4], name);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = codex::config_path(dir.path());
+        std::fs::write(
+            &path,
+            format!("[mcp_servers.{name}]\ncommand = {TEST_EXE:?}\nargs = [\"serve\"]\n"),
+        )
+        .unwrap();
+        let codex = reg(registrations::Client::Codex);
+        reregister(
+            &mut runner,
+            &codex,
+            Path::new(TEST_EXE),
+            Some(dir.path()),
+            None,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(r#"args = ["serve", "--profile", "work"]"#),
+            "{text}"
+        );
+
+        // Остальные проверки имени остались.
+        for name in ["--evil", "a b"] {
+            let mut bad = reg(registrations::Client::ClaudeCode);
+            bad.name = name.into();
+            let mut runner = FakeRunner::default();
+            let err = reregister(&mut runner, &bad, Path::new(TEST_EXE), None, None).unwrap_err();
+            assert!(err.contains("invalid server name"), "{err}");
+            assert!(runner.calls.is_empty());
         }
     }
 

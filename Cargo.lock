@@ -2039,8 +2039,8 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcp-kit"
-version = "0.3.0"
-source = "git+https://git.sourcecraft.dev/filipov-dev/mcp-kit.git?tag=v0.3.0#95460aa644653e551fc1fec7cfd5e57d656b4b9e"
+version = "0.3.1"
+source = "git+https://git.sourcecraft.dev/filipov-dev/mcp-kit.git?tag=v0.3.1#dde627a0843730025d7799fa9989a9ac2715274f"
 dependencies = [
  "clap",
  "dirs",
@@ -3008,7 +3008,7 @@ dependencies = [
 
 [[package]]
 name = "rustore-api"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -3032,7 +3032,7 @@ dependencies = [
 
 [[package]]
 name = "rustore-mcp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3043,6 +3043,7 @@ dependencies = [
  "nix",
  "reqwest",
  "rmcp",
+ "rustix",
  "rustore-api",
  "rustore-mcp-core",
  "serde",
@@ -3062,7 +3063,7 @@ dependencies = [
 
 [[package]]
 name = "rustore-mcp-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "jaq-core",
  "jaq-json",

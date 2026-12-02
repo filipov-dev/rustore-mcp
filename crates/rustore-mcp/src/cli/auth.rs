@@ -51,9 +51,10 @@ pub enum AuthCommand {
     /// settings the server starts with.
     ///
     /// The settings are the access and its approval (macOS), directories, toolsets, custom
-    /// tools, limits and logs; if the server cannot start with them, the reason is shown.
-    /// They are changed with `rustore-mcp ui`. The private key and the token are never
-    /// printed.
+    /// tools, limits and logs. They are changed with `rustore-mcp ui`. If the server cannot
+    /// start (no key or invalid settings), the command still prints all of this, then the
+    /// reason, and exits with code 1. A failed check of the key by RuStore does not change
+    /// the exit code. The private key and the token are never printed.
     Status(StatusArgs),
     /// Remove the stored key of the profile from the system keychain.
     ///
@@ -363,7 +364,9 @@ fn access_description(level: Level) -> &'static str {
     }
 }
 
-/// `auth status`: ключ и push профиля и действующие настройки сервера.
+/// `auth status`: ключ и push профиля и действующие настройки сервера. Если сервер не
+/// запустится, после отчёта — ошибка с причинами. Неудачная проверка ключа в RuStore запуску
+/// не мешает и ошибкой не считается.
 pub async fn status<V: KeyVerifier>(
     store: &dyn KeyStore,
     repo: &ProfileRepo,
@@ -426,11 +429,15 @@ pub async fn status<V: KeyVerifier>(
         ui.say(&format!("{:<11}{value}", format!("{label}:")));
     }
     ui.say(&format!("Profiles:  {}", repo.path().display()));
-    if let Some(problem) = report.problem {
-        ui.say(&format!("The server cannot start: {problem}"));
-    }
-    if key.is_none() {
-        ui.say("The server cannot start until the profile has a RuStore API key.");
+    let no_key = key
+        .is_none()
+        .then(|| "it has no valid RuStore API key".to_owned());
+    let problems: Vec<String> = no_key.into_iter().chain(report.problem).collect();
+    if !problems.is_empty() {
+        bail!(
+            "profile `{profile}` is not ready, the server cannot start: {}",
+            problems.join("; ")
+        );
     }
     Ok(())
 }
@@ -598,7 +605,7 @@ mod tests {
     use std::fs;
 
     use rustore_api::auth::MemoryStore;
-    use rustore_api::testing;
+    use rustore_api::{ApiKey, testing};
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -658,17 +665,47 @@ mod tests {
             self.repo.upsert(profile, settings).unwrap();
         }
 
-        /// Вывод `auth status --no-verify`.
+        /// Вывод `auth status --no-verify` и ошибка, с которой команда завершилась.
+        async fn status(
+            &self,
+            profile: &str,
+            approvals: Option<&dyn ApprovalStore>,
+        ) -> (String, Option<String>) {
+            let mut ui = ScriptedUi::default();
+            let result =
+                status::<FakeVerifier>(&self.store, &self.repo, approvals, None, &mut ui, profile)
+                    .await;
+            (ui.text(), result.err().map(|err| format!("{err:#}")))
+        }
+
+        /// Вывод успешного `auth status --no-verify`.
         async fn status_text(
             &self,
             profile: &str,
             approvals: Option<&dyn ApprovalStore>,
         ) -> String {
-            let mut ui = ScriptedUi::default();
-            status::<FakeVerifier>(&self.store, &self.repo, approvals, None, &mut ui, profile)
-                .await
-                .unwrap();
-            ui.text()
+            let (text, err) = self.status(profile, approvals).await;
+            assert_eq!(err, None, "{text}");
+            text
+        }
+    }
+
+    /// Хранилище, в котором запись ключа не разбирается.
+    struct CorruptedKeys;
+
+    impl KeyStore for CorruptedKeys {
+        fn get(&self, profile: &str) -> Result<ApiKey, AuthError> {
+            Err(AuthError::Corrupted {
+                profile: profile.to_owned(),
+            })
+        }
+
+        fn set(&self, _profile: &str, _key: &ApiKey) -> Result<(), AuthError> {
+            unreachable!()
+        }
+
+        fn delete(&self, _profile: &str) -> Result<(), AuthError> {
+            unreachable!()
         }
     }
 
@@ -736,7 +773,6 @@ mod tests {
             .unwrap();
         let text = ui.text();
         assert!(text.contains("Key:       test***"), "{text}");
-        assert!(!text.contains("cannot start"), "{text}");
         assert!(text.contains("listed 2 apps"), "{text}");
         assert!(text.contains("Packages:  com.example.app"), "{text}");
         assert!(text.contains("Push:      not configured"), "{text}");
@@ -755,13 +791,29 @@ mod tests {
         assert!(s.repo.get("codex").unwrap().is_none());
         assert!(ui.text().contains("Company > RuStore API"), "{}", ui.text());
 
-        let mut ui = ScriptedUi::default();
-        status(&s.store, &s.repo, None, Some(&verifier), &mut ui, "codex")
-            .await
-            .unwrap();
-        let text = ui.text();
+        // Без ключа: отчёт целиком, затем ошибка.
+        let (text, err) = s.status("codex", None).await;
         assert!(text.contains("Key:       not found"), "{text}");
-        assert!(text.contains("cannot start until"), "{text}");
+        assert!(text.contains("auth login --profile codex"), "{text}");
+        assert!(text.contains("Profiles:  "), "{text}");
+        assert_eq!(
+            err.as_deref(),
+            Some(
+                "profile `codex` is not ready, the server cannot start: it has no valid RuStore \
+                 API key"
+            )
+        );
+
+        // Испорченная запись ключа — тоже ошибка.
+        let mut ui = ScriptedUi::default();
+        let err = status::<FakeVerifier>(&CorruptedKeys, &s.repo, None, None, &mut ui, "codex")
+            .await
+            .unwrap_err();
+        assert!(ui.text().contains("Profiles:  "), "{}", ui.text());
+        assert!(
+            err.to_string().contains("no valid RuStore API key"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -782,7 +834,6 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected}\n{text}");
         }
-        assert!(!text.contains("cannot start"), "{text}");
 
         // Профиль только с allow_destructive (записан вручную) — тоже удаление и запись.
         let config_dir = s.repo.path().parent().unwrap();
@@ -906,15 +957,27 @@ mod tests {
             ),
         ] {
             s.save("ci", &bad);
-            let text = s.status_text("ci", None).await;
-            let problem = text
-                .lines()
-                .find(|line| line.starts_with("The server cannot start: "))
-                .unwrap_or_else(|| panic!("{text}"));
-            assert!(problem.contains(expected), "{problem}");
-            assert!(problem.contains("`rustore-mcp ui`"), "{problem}");
+            let (text, err) = s.status("ci", None).await;
+            let err = err.unwrap_or_else(|| panic!("{text}"));
+            assert!(err.contains("profile `ci` is not ready"), "{err}");
+            assert!(err.contains(expected), "{err}");
+            assert!(err.contains("`rustore-mcp ui`"), "{err}");
+            assert!(!err.contains("RuStore API key"), "{err}");
+            // Отчёт выведен целиком, причина — только в ошибке.
             assert!(text.contains("Key:       test***"), "{text}");
+            assert!(text.contains("Profiles:  "), "{text}");
+            assert!(!text.contains("cannot start"), "{text}");
         }
+
+        // Несколько причин — в одной ошибке.
+        let bad = ProfileConfig {
+            toolsets: vec!["nope".into()],
+            ..config()
+        };
+        s.save("nokey", &bad);
+        let err = s.status("nokey", None).await.1.unwrap();
+        assert!(err.contains("no valid RuStore API key; "), "{err}");
+        assert!(err.contains("unknown toolset `nope`"), "{err}");
     }
 
     #[tokio::test]
