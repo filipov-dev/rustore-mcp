@@ -23,6 +23,10 @@ BIN_NAME="rustore-mcp"
 # release first. Filled in by the release pipeline; keep the markers.
 # @@RELEASES_BEGIN@@
 RELEASES='
+v0.4.2 rustore-mcp-v0.4.2-macos-universal.tar.gz 1fca403f33233cbba3c5fbb5330fd3908b1056bcfb46e14fcdb6ca2ea1eb04b0 https://github.com/filipov-dev/rustore-mcp/releases/download/v0.4.2/rustore-mcp-v0.4.2-macos-universal.tar.gz
+v0.4.2 rustore-mcp-v0.4.2-linux-x86_64.tar.gz e913d5c52bc09b603a1160d5bd50592f95d0ea17cd94acb0fc8e66d8dfa9d5dd https://github.com/filipov-dev/rustore-mcp/releases/download/v0.4.2/rustore-mcp-v0.4.2-linux-x86_64.tar.gz
+v0.4.2 rustore-mcp-v0.4.2-linux-aarch64.tar.gz 1caf2c253bfceed2452dfdfc728daa8ae46ddf9f69995f0bfd659469486421a5 https://github.com/filipov-dev/rustore-mcp/releases/download/v0.4.2/rustore-mcp-v0.4.2-linux-aarch64.tar.gz
+v0.4.2 SHA256SUMS - https://github.com/filipov-dev/rustore-mcp/releases/download/v0.4.2/SHA256SUMS
 v0.4.1 rustore-mcp-v0.4.1-macos-universal.tar.gz 6063ee4390709c1579f2cd84b07f07a3051db1c83ef928da9af68b2a7f8d24ad https://github.com/filipov-dev/rustore-mcp/releases/download/v0.4.1/rustore-mcp-v0.4.1-macos-universal.tar.gz
 v0.4.1 rustore-mcp-v0.4.1-linux-x86_64.tar.gz ea2b82ee75404532a2ef718431eb73dbe8b297cfe04583f7c7dbabaecf960bbb https://github.com/filipov-dev/rustore-mcp/releases/download/v0.4.1/rustore-mcp-v0.4.1-linux-x86_64.tar.gz
 v0.4.1 rustore-mcp-v0.4.1-linux-aarch64.tar.gz fbe74ebb5ad9134874f0e6fe8e11af1c6771e2ae4d2d6f7da321ff0fff51f83c https://github.com/filipov-dev/rustore-mcp/releases/download/v0.4.1/rustore-mcp-v0.4.1-linux-aarch64.tar.gz
