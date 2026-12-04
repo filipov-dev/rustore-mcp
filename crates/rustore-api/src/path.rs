@@ -46,7 +46,15 @@ const MAX_DECODE_ROUNDS: usize = 3;
 /// - `%` всегда образует корректную тройку `%XX`;
 /// - нет пустых сегментов (`//`) кроме завершающего `/`;
 /// - ни один сегмент ни в исходном, ни в раскодированном виде не равен `.` или `..`,
-///   а раскодированный сегмент не содержит `.`/`..` между `/` или `\` и управляющих символов.
+///   а раскодированный сегмент не содержит `.`/`..` между `/` или `\` и управляющих символов;
+/// - нет `;` ни в исходном, ни в раскодированном виде (`%3B`, `%253B`): серверы на Java
+///   (Tomcat, Jetty, Spring) отрезают от сегмента всё после `;` (параметры сегмента), и
+///   `permissions;x=1` у них — тот же ресурс, что `permissions`, хотя сопоставление
+///   с операциями этого не видит.
+///
+/// Это проверка путей, которые пришли извне (аргумент `api_request`, ссылки постраничной
+/// выдачи). Пути из [`render_path`] проверяет [`validate_service_request_path`]: в значениях
+/// параметров `;` допустима и кодируется как `%3B`.
 pub fn validate_relative_path(path: &str) -> Result<(), ApiError> {
     validate_service_path(ApiService::PublicApi, path)
 }
@@ -55,6 +63,30 @@ pub fn validate_relative_path(path: &str) -> Result<(), ApiError> {
 /// префикса проекта и начинается с `/messages:send` ([`ApiService::Push`]) или
 /// `/topics/` ([`ApiService::PushTopics`]); остальные требования те же.
 pub fn validate_service_path(service: ApiService, path: &str) -> Result<(), ApiError> {
+    validate(service, path, Semicolons::Reject)
+}
+
+/// Как [`validate_service_path`], но допускает закодированную `;` (`%3B`) в сегменте.
+///
+/// Так [`render_service_path`] передаёт `;` из значения параметра: Java-серверы отрезают
+/// параметры сегмента только по сырой `;`, а `%3B` для них — часть значения, и уровень
+/// доступа сгенерированного инструмента от пути не зависит. Сырая `;` отклоняется и здесь.
+/// Исполнитель проверяет так каждый запрос; путь от агента до него уже прошёл строгую
+/// [`validate_relative_path`].
+pub fn validate_service_request_path(service: ApiService, path: &str) -> Result<(), ApiError> {
+    validate(service, path, Semicolons::AllowEncoded)
+}
+
+/// Как относиться к `;`, которая появляется после percent-раскодирования сегмента.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Semicolons {
+    /// Отклонять: путь пришёл извне, и `%3B` в нём может обойти проверку уровня доступа.
+    Reject,
+    /// Допускать: `%3B` получена кодированием значения параметра.
+    AllowEncoded,
+}
+
+fn validate(service: ApiService, path: &str, semicolons: Semicolons) -> Result<(), ApiError> {
     let invalid = |reason: &str| {
         Err(ApiError::InvalidPath(format!(
             "{reason}: `{}`",
@@ -98,14 +130,9 @@ pub fn validate_service_path(service: ApiService, path: &str) -> Result<(), ApiE
             }
         }
     }
-    let decoded = |segment: &str| {
-        percent_decode_str(segment)
-            .decode_utf8_lossy()
-            .to_lowercase()
-    };
     if segments.len() >= 2
-        && decoded(segments[0]) == AUTH_SEGMENTS[0]
-        && decoded(segments[1]) == AUTH_SEGMENTS[1]
+        && canonical_segment(segments[0]) == AUTH_SEGMENTS[0]
+        && canonical_segment(segments[1]) == AUTH_SEGMENTS[1]
     {
         return invalid("токен RuStore API получает сервер, а не запрос к API");
     }
@@ -118,20 +145,22 @@ pub fn validate_service_path(service: ApiService, path: &str) -> Result<(), ApiE
             }
             return invalid("пустой сегмент пути");
         }
-        if !segment_is_safe(segment) {
-            return invalid("сегменты `.` и `..` запрещены, в том числе в закодированном виде");
+        if !segment_is_safe(segment, semicolons) {
+            return invalid(
+                "сегменты `.` и `..` и символ `;` запрещены, в том числе в закодированном виде",
+            );
         }
     }
     Ok(())
 }
 
 /// Подставляет параметры в шаблон пути вида `/public/v1/application/{packageName}/feedback/{feedbackId}`
-/// и проверяет результат через [`validate_relative_path`].
+/// и проверяет результат через [`validate_service_request_path`].
 ///
 /// Значение параметра кодируется как один сегмент пути: `a/b` превращается в `a%2Fb`,
 /// поэтому значение не может добавить сегменты или выйти из пути. Отсутствующий или
 /// пустой параметр даёт [`ApiError::MissingPathParam`]. Значения `.` и `..` отклоняются
-/// проверкой итогового пути.
+/// проверкой итогового пути; `;` кодируется как `%3B`.
 pub fn render_path<F>(template: &str, lookup: F) -> Result<String, ApiError>
 where
     F: FnMut(&str) -> Option<String>,
@@ -140,7 +169,7 @@ where
 }
 
 /// Как [`render_path`], но итоговый путь проверяется для сервиса `service`
-/// ([`validate_service_path`]).
+/// ([`validate_service_request_path`]).
 pub fn render_service_path<F>(
     service: ApiService,
     template: &str,
@@ -180,7 +209,7 @@ where
         rest = &after[close + 1..];
     }
     out.push_str(rest);
-    validate_service_path(service, &out)?;
+    validate_service_request_path(service, &out)?;
     Ok(out)
 }
 
@@ -206,7 +235,9 @@ pub fn path_for_log(path: &str) -> String {
         .join("/")
 }
 
-/// `pchar` из RFC 3986 плюс разделитель `/`; `%` проверяется отдельно.
+/// `pchar` из RFC 3986 без `;` плюс разделитель `/`; `%` проверяется отдельно.
+///
+/// `;` исключена: Java-серверы считают всё после неё параметрами сегмента и отрезают.
 fn is_allowed_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(
@@ -223,13 +254,43 @@ fn is_allowed_char(c: char) -> bool {
                 | '*'
                 | '+'
                 | ','
-                | ';'
                 | '='
                 | ':'
                 | '@'
                 | '/'
                 | '%'
         )
+}
+
+/// Сегмент в том виде, к которому его может привести сервер API: полностью раскодирован
+/// (до [`MAX_DECODE_ROUNDS`] раундов), до первого раскодированного `/` или `\` и до первой
+/// `;`, без пробельных символов по краям, точек в конце и расширения (`auth.json`), в нижнем
+/// регистре. По нему проверяются запреты путей: `/public/auth;`, `/public/auth%20` или
+/// `/public/%2561uth` — тот же `/public/auth`.
+fn canonical_segment(segment: &str) -> String {
+    let mut current = segment.to_owned();
+    for _ in 0..MAX_DECODE_ROUNDS {
+        let decoded = percent_decode_str(&current)
+            .decode_utf8_lossy()
+            .into_owned();
+        if decoded == current {
+            break;
+        }
+        current = decoded;
+    }
+    let head = current
+        .split(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default();
+    let trimmed = head.trim().trim_end_matches('.').trim_end();
+    let stem = match trimmed.split_once('.') {
+        Some((stem, _extension)) if !stem.is_empty() => stem,
+        _ => trimmed,
+    };
+    stem.to_lowercase()
 }
 
 fn has_valid_percent_triplets(path: &str) -> bool {
@@ -256,8 +317,10 @@ fn has_valid_percent_triplets(path: &str) -> bool {
 /// Закодированный `/` внутри значения (`a%2Fb`) допустим — так `render_path` передаёт
 /// значения со слешем. Но если сервер раскодирует `%2F` до маршрутизации, `..%2F..`
 /// превратится в обход каталога, поэтому раскодированный сегмент дополнительно делим
-/// по `/` и `\` и ищем `.`/`..`.
-fn segment_is_safe(segment: &str) -> bool {
+/// по `/` и `\` и ищем `.`/`..`. Раскодированная `;` отклоняется, если этого требует
+/// `semicolons`: сервер, который раскодирует путь до разбора параметров сегмента, отрежет
+/// хвост после неё.
+fn segment_is_safe(segment: &str, semicolons: Semicolons) -> bool {
     let mut current = segment.to_string();
     for _ in 0..=MAX_DECODE_ROUNDS {
         if current
@@ -267,6 +330,9 @@ fn segment_is_safe(segment: &str) -> bool {
             return false;
         }
         if current.chars().any(char::is_control) {
+            return false;
+        }
+        if semicolons == Semicolons::Reject && current.contains(';') {
             return false;
         }
         if !current.contains('%') {
@@ -473,6 +539,83 @@ mod tests {
         assert!(render_path("https://evil/{x}", |_| Some("v".into())).is_err());
         // Значение параметра не может подменить корень пути API.
         assert!(render_path("/{root}/v1/application", |_| Some("v1".into())).is_err());
+    }
+
+    #[test]
+    fn auth_ban_checks_the_canonical_segment() {
+        // Сервер API может отрезать `;`-хвост, раскодировать путь (в том числе дважды),
+        // обрезать пробелы, точки и расширение: запрет `/public/auth` действует и тогда.
+        for path in [
+            "/public/auth",
+            "/public/auth;",
+            "/public/auth;x=1/",
+            "/public/auth%3B",
+            "/public/auth%20",
+            "/public/%20auth",
+            "/public/auth%09",
+            "/public/auth.",
+            "/public/auth.json",
+            "/public/auth%2Fx",
+            "/public/auth%5Cx",
+            "/public/%2561uth",
+            "/public/%252561uth",
+            "/public/%41UTH",
+        ] {
+            for service_path in [validate_relative_path, validate_service_request_path_public] {
+                assert!(
+                    matches!(service_path(path), Err(ApiError::InvalidPath(_))),
+                    "{path:?} должен отклоняться"
+                );
+            }
+        }
+        // Похожие пути других ресурсов не запрещены.
+        assert!(validate_relative_path("/public/authors").is_ok());
+        assert!(validate_relative_path("/public/v1/auth").is_ok());
+    }
+
+    fn validate_service_request_path_public(path: &str) -> Result<(), ApiError> {
+        validate_service_request_path(ApiService::PublicApi, path)
+    }
+
+    #[test]
+    fn rejects_semicolons_raw_and_encoded() {
+        // Java-серверы отрезают параметры сегмента после `;`: `publish;` для них — `publish`,
+        // а сопоставление с операциями видело бы неизвестный путь.
+        for path in [
+            "/public/v1/application/p/version/1/publish;",
+            "/public/v1/application/p/version/1/publish;x=1",
+            "/public/v1/application/p/version/1;x=1/publish",
+            "/public/applications/a/purchases/p:cancel;x=1",
+            "/public/v1/application/p/version/1/publish%3B",
+            "/public/v1/application/p/version/1/publish%3bx=1",
+            "/public/v1/application/p/version/1/publish%253B",
+            "/public/v1/application/p/version/1/publish%25253B",
+        ] {
+            assert!(
+                matches!(validate_relative_path(path), Err(ApiError::InvalidPath(_))),
+                "{path:?} должен отклоняться"
+            );
+        }
+        // Проверка исполнителя допускает только закодированную `;` из значений параметров.
+        assert!(validate_service_request_path_public("/public/applications/a;").is_err());
+        assert!(
+            validate_service_request_path_public("/public/applications/a/purchases/a%3Bb").is_ok()
+        );
+    }
+
+    #[test]
+    fn render_encodes_semicolons_in_values() {
+        let p = params(&[("appId", "1"), ("purchaseId", "a;b=1")]);
+        let rendered = render_path(
+            "/public/applications/{appId}/purchases/{purchaseId}:cancel",
+            |n| p.get(n).cloned(),
+        )
+        .unwrap();
+        assert_eq!(
+            rendered,
+            "/public/applications/1/purchases/a%3Bb%3D1:cancel"
+        );
+        assert!(validate_service_request_path_public(&rendered).is_ok());
     }
 
     #[test]

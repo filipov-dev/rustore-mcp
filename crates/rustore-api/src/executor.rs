@@ -3,7 +3,7 @@
 //! Исполнитель не зависит от таблицы операций: он принимает метод, относительный путь,
 //! query и тело ([`ApiRequest`]). Все сгенерированные инструменты и `api_request` работают
 //! через [`ApiClient::execute`]. Это граница безопасности:
-//! - путь проверяется [`validate_relative_path`] и приклеивается к `base_url`, поэтому
+//! - путь проверяется [`validate_service_request_path`] и приклеивается к `base_url`, поэтому
 //!   запрос не уходит на другой хост;
 //! - заголовок `Public-Token` формируется только здесь из источника токенов
 //!   ([`ClientConfig::tokens`]), запрос не может его переопределить; заголовок помечен как
@@ -44,6 +44,7 @@ use crate::spec::ApiService;
 
 pub use crate::path::{
     render_path, render_service_path, validate_relative_path, validate_service_path,
+    validate_service_request_path,
 };
 
 /// Базовый адрес публичного API RuStore. Пути запросов начинаются с `/public/...`.
@@ -752,7 +753,7 @@ impl ApiClient {
         path: &str,
         query: &[(String, String)],
     ) -> Result<url::Url, ApiError> {
-        validate_service_path(service, path)?;
+        validate_service_request_path(service, path)?;
 
         let mut url = base.clone();
         let prefix = url.path().trim_end_matches('/').to_string();

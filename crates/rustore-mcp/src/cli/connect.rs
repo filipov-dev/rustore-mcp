@@ -549,14 +549,15 @@ mod tests {
             timeout: Some(30),
             ..ProfileSettings::default()
         };
+        let verifier = EditingVerifier {
+            repo: &fx.repo,
+            profile: "default",
+            settings: narrowed.clone(),
+        };
         let mut env = ConnectEnv {
             store: &fx.store,
             repo: &fx.repo,
-            verifier: Some(&EditingVerifier {
-                repo: &fx.repo,
-                profile: "default",
-                settings: narrowed.clone(),
-            }),
+            verifier: Some(&verifier),
             runner: &mut fx.runner,
             ui: &mut fx.ui,
             exe: PathBuf::from(TEST_EXE),

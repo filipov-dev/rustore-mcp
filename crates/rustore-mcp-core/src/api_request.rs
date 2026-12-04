@@ -25,7 +25,7 @@ use crate::files::{FilePolicy, LOCAL_FILES_DISABLED};
 use crate::jq::add_jq_argument;
 use crate::registry::{access_hint, access_name};
 use crate::request::SAVE_TO_ARG;
-use crate::routes::{AccessDecision, default_access, required_access};
+use crate::routes::{AccessDecision, UnclearPath, default_access, required_access};
 
 /// Имя инструмента.
 pub const API_REQUEST_TOOL: &str = "api_request";
@@ -64,7 +64,7 @@ pub fn api_request_tool(max_access: AccessLevel, local_files: bool) -> Tool {
             "description": "API path starting with `/public/`, e.g. \
                 `/public/v1/application/com.example.app/comment`. Full URLs, \
                 `?` and `#` are rejected: pass query parameters in `query`. Percent-encode \
-                special characters inside a segment."
+                special characters inside a segment; `;` is rejected, even encoded."
         },
         "query": {
             "type": "object",
@@ -170,7 +170,7 @@ pub fn prepare(
 
     // Уровень доступа проверяется раньше всего остального: в отказе не раскрываются
     // подробности о локальных файлах.
-    let decision = required_access(method, &path);
+    let decision = required_access(method, &path).map_err(|unclear| unclear_path(&unclear))?;
     check_access(method, &path, &decision, max_access, !files.is_disabled())?;
 
     if method == HttpMethod::Get && present("body") {
@@ -232,6 +232,18 @@ fn check_download(
          in the result",
         method.as_str()
     )))
+}
+
+/// Отказ для пути без совпадения, который сервер API может нормализовать.
+fn unclear_path(unclear: &UnclearPath) -> ToolError {
+    ToolError::new(format!(
+        "argument `path` matches no known API operation, and its segment `{}` contains \
+         characters that the API server may strip or decode before routing (`;`, an encoded \
+         `/`, `\\`, `%` or whitespace, or a trailing `.` or space), so the access level of the \
+         request cannot be determined and it is not sent. Use the exact path of the operation \
+         (find it with `api_search`) without these characters",
+        unclear.segment.escape_debug()
+    ))
 }
 
 /// Уровень доступа запроса против уровня сервера. `local` — сервер на машине агента
@@ -456,6 +468,113 @@ mod tests {
         .unwrap();
         assert!(prepared.operation.is_none());
         assert_eq!(prepared.access, AccessLevel::Read);
+    }
+
+    #[test]
+    fn path_normalization_does_not_lower_access() {
+        // Java-серверы отрезают параметры сегмента после `;`, некоторые раскодируют `%2F`,
+        // обрезают пробелы и точки или отбрасывают расширение: такие пути не должны получать
+        // уровень ниже, чем у операции, к которой их приведёт сервер.
+        let write = AccessLevel::Write;
+        let version = "/public/v1/application/p/version/1";
+        for (method, path) in [
+            ("POST", format!("{version}/publish;")),
+            ("POST", format!("{version}/publish;x=1")),
+            ("POST", format!("{version};x=1/publish")),
+            (
+                "PUT",
+                "/public/applications/a/purchases/p:cancel;x=1".to_owned(),
+            ),
+            ("POST", format!("{version}/publish%3B")),
+            ("POST", format!("{version}/publish%253Bx=1")),
+        ] {
+            let message = err(json!({"method": method, "path": path}), write);
+            assert!(
+                message.contains("not a valid API path"),
+                "{path}: {message}"
+            );
+        }
+        for (method, path) in [
+            ("POST", format!("{version}/publish%20")),
+            ("POST", format!("{version}/publish.")),
+            ("POST", format!("{version}/publish.json")),
+            ("POST", format!("{version}/publish%2520")),
+            ("POST", format!("{version}%2Fpublish")),
+            ("POST", format!("{version}%252Fpublish")),
+            ("POST", format!("{version}%5Cpublish")),
+            (
+                "PUT",
+                "/public/applications/a/purchases/p:cancel%20".to_owned(),
+            ),
+            (
+                "PUT",
+                "/public/applications/a/purchases/p:cancel.json".to_owned(),
+            ),
+        ] {
+            let message = err(json!({"method": method, "path": path}), write);
+            assert!(
+                message.contains("needs destructive access")
+                    || message.contains("matches no known API operation"),
+                "{path}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_path_is_refused_in_any_form() {
+        for path in [
+            "/public/auth",
+            "/public/auth;",
+            "/public/auth%20",
+            "/public/%2561uth",
+            "/public/auth.json",
+            "/public/AUTH/",
+        ] {
+            let message = err(
+                json!({"method": "POST", "path": path}),
+                AccessLevel::Destructive,
+            );
+            assert!(
+                message.contains("not a valid API path"),
+                "{path}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn unclear_paths_without_operation_are_refused() {
+        for method in ["GET", "POST", "DELETE"] {
+            for path in [
+                "/public/no/such%2Fendpoint",
+                "/public/no/such%5Cendpoint",
+                "/public/no/such%2520endpoint",
+                "/public/no/such%20",
+                "/public/no/such.",
+                "/public/no/such%2e",
+                "/public/no/such%25",
+            ] {
+                let message = err(
+                    json!({"method": method, "path": path}),
+                    AccessLevel::Destructive,
+                );
+                assert!(
+                    message.contains("matches no known API operation"),
+                    "{method} {path}: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn encoded_characters_in_matched_paths_still_work() {
+        // Идентификаторы с пробелом и слешем совпадают с операциями и не отклоняются.
+        for path in [
+            "/public/v1/application/com.example.app/feedback/1%202",
+            "/public/v1/application/com.example%2Fapp/version",
+        ] {
+            let prepared = prep(json!({"method": "GET", "path": path}), AccessLevel::Read);
+            assert!(prepared.is_ok(), "{path}");
+        }
     }
 
     #[test]
